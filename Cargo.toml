@@ -56,7 +56,7 @@ sha1 = "0.10"
 # tokio-tungstenite/tokio-rustls. Having both enabled makes rustls 0.23
 # unable to auto-pick a default CryptoProvider and panic on first TLS use.
 # Pin to `ring` only so exactly one provider is compiled.
-rustls = { version = "0.23.43", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 webpki-roots = "0.26"
 lettre = { version = "0.11.23", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
 mailparse = "0.17"
@@ -71,7 +71,7 @@ prost = "0.14"
 # readability 默认 features 含 reqwest 0.11（from_url 便利方法），本仓库自带 reqwest 0.12 且
 # 自己抓页面，故关掉 default-features 去掉那条冗余依赖链。
 readability = { version = "0.3.0", default-features = false }
-html2text = "0.17.1"
+html2text = "0.17.4"
 # readability::extractor::extract 需要 url::Url 入参；作为直接依赖显式引入。
 url = "2"
 # `--open`（无参数/双击启动默认开启）用系统默认浏览器打开 WebUI；
