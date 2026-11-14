@@ -13,10 +13,12 @@ tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "charset", "http2", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
+toml = "1"
 # 结构化配置保存（PUT /api/config）时做定点合并，保留未改动段落的注释。
-# 版本须与 toml 0.8 内部依赖的 toml_edit 一致（0.22.x），避免重复编译。
-toml_edit = "0.22"
+# toml 1.x 自身不再依赖 toml_edit（改用 toml_parser/toml_writer），两者的版本
+# 不再需要互相锁定；但两者都建立在同一套 toml_parser 1.1 之上，同时升级可避免
+# 在依赖树里并存两代解析器。
+toml_edit = "0.25"
 # serde_yaml 0.9 is upstream-deprecated; serde_yaml_ng is the maintained drop-in fork
 serde_yaml_ng = "0.10"
 rusqlite = { version = "0.40", features = ["bundled", "functions"] }

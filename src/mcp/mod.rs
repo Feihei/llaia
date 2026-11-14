@@ -344,12 +344,12 @@ command = "echo"
 
     #[test]
     fn test_parse_error_hint_for_capitalized_bool() {
-        // Python 风格大写 True：toml crate 报误导性的 "invalid string"，
-        // 我们的提示必须指出行号与正确写法
+        // Python 风格大写 True：toml 1.x 自身已能报 "invalid boolean, expected `true`"，
+        // hint 仍负责补出完整行内容与"必须小写"的措辞
         let raw =
             "[[server]]\nid = \"x\"\ntransport = \"stdio\"\ncommand = \"echo\"\nenabled = True\n";
         let err = McpConfig::from_str_validate(raw).unwrap_err().to_string();
-        assert!(err.contains("invalid string"), "got: {}", err);
+        assert!(err.contains("invalid boolean"), "got: {}", err);
         assert!(err.contains("line 5"), "got: {}", err);
         assert!(err.contains("enabled = True"), "got: {}", err);
         assert!(err.contains("lowercase"), "got: {}", err);
@@ -357,11 +357,11 @@ command = "echo"
 
     #[test]
     fn test_parse_error_hint_for_fullwidth_true() {
-        // 中文输入法全角模式下的 ｔｒｕｅ：终端里肉眼看与小写 true 无差别，
-        // 提示必须把非 ASCII 字符转义显示出来
+        // 中文输入法全角模式下的 ｔｒｕｅ：解析器只报 "string values must be quoted"，
+        // 终端里肉眼看与小写 true 无差别，提示必须把非 ASCII 字符转义显示出来
         let raw = "[[server]]\nid = \"x\"\ntransport = \"stdio\"\ncommand = \"echo\"\nenabled = \u{ff54}\u{ff52}\u{ff55}\u{ff45}\n".to_string();
         let err = McpConfig::from_str_validate(&raw).unwrap_err().to_string();
-        assert!(err.contains("invalid string"), "got: {}", err);
+        assert!(err.contains("string values must be quoted"), "got: {}", err);
         assert!(err.contains("\\u{ff54}"), "got: {}", err);
         assert!(err.contains("lowercase"), "got: {}", err);
     }
