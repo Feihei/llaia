@@ -15,7 +15,7 @@ use crate::agent::{AgentRegistry, MediaKind};
 use crate::channels::qq::split_reply;
 use crate::channels::Channel;
 use crate::config::WechatConfig;
-use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
+use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use aes::Aes128;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -1046,11 +1046,12 @@ pub fn pkcs7_unpad(data: &[u8], block_size: usize) -> Vec<u8> {
 
 /// AES-128-ECB 加密（CDN 媒体上传用），自动 PKCS7 padding
 pub fn aes_ecb_encrypt(key: &[u8; 16], data: &[u8]) -> Vec<u8> {
-    let cipher = Aes128::new(GenericArray::from_slice(key));
+    let cipher = Aes128::new_from_slice(key).expect("AES-128 key is exactly 16 bytes");
     let mut buf = pkcs7_pad(data, 16);
     // pkcs7_pad 保证长度是 16 的倍数，无余数块
     for chunk in buf.as_chunks_mut::<16>().0 {
-        cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
+        let block: &mut aes::Block = chunk.into();
+        cipher.encrypt_block(block);
     }
     buf
 }

@@ -69,7 +69,11 @@ impl PidFile {
     }
 
     fn is_process_alive(&self, pid: u32) -> bool {
-        let mut sys = System::new();
+        // sysinfo 0.40 起 System::new() 是 fallible 的；初始化失败按"不存活"处理，
+        // 与旧行为一致（拿不到进程表时 refresh 也不会命中）。
+        let Ok(mut sys) = System::new() else {
+            return false;
+        };
         let pid = Pid::from_u32(pid);
         // 只刷新目标进程，避免全量扫描（nothing() 够了：判断存活只需进程存在）
         sys.refresh_processes_specifics(

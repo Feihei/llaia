@@ -37,7 +37,7 @@ shellexpand = "3"
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 async-stream = "0.3"
-sysinfo = "0.39"
+sysinfo = "0.40"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 base64 = "0.23"
 mime_guess = "2"
@@ -47,10 +47,10 @@ rust-embed = "8"
 rand = "0.10"
 tokio-cron-scheduler = "0.15"
 dotenvy = "0.15"
-aes = "0.8"
-md-5 = "0.10"
-# QQ 富媒体分片上传要求整文件 SHA1 校验值（与 md-5 同属 RustCrypto digest 0.10 系）
-sha1 = "0.10"
+aes = "0.9"
+md-5 = "0.11"
+# QQ 富媒体分片上传要求整文件 SHA1 校验值（与 md-5 同属 RustCrypto digest 0.11 系）
+sha1 = "0.11"
 # default features pull in `aws-lc-rs`, which conflicts with the `ring`
 # provider already selected transitively by reqwest/hyper-rustls and
 # tokio-tungstenite/tokio-rustls. Having both enabled makes rustls 0.23
