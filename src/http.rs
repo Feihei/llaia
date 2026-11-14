@@ -53,9 +53,25 @@ pub fn set_proxy(mode: ProxyMode) {
     *PROXY_MODE.write().unwrap_or_else(|e| e.into_inner()) = mode;
 }
 
+/// 进程内安装 rustls 的 crypto provider（幂等）。
+///
+/// reqwest 0.13 用 `rustls-no-provider` feature 时不会替你选 provider，首个
+/// `Client::build()` 会直接 panic（"No rustls crypto provider is configured"）。
+/// 我们刻意不用默认的 aws-lc（见 Cargo.toml 里 rustls 的 ring-only 说明），
+/// 所以必须在这里显式装 ring。放在唯一 client 构建入口上，测试与各命令
+/// （serve / chat / doctor）都自然覆盖，不需要在 main 里另加一处初始化。
+fn ensure_crypto_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // 已被别处装过时返回 Err(AlreadyInstalled)，忽略即可。
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 /// 统一 client 构建入口：调用方在此之上链自己的 timeout / UA / redirect 等。
 /// 代理失败（URL 非法）防御性回退直连——`Config::load` 已校验，正常不可达。
 pub fn client_builder() -> reqwest::ClientBuilder {
+    ensure_crypto_provider();
     let builder = reqwest::Client::builder();
     match proxy_mode() {
         ProxyMode::None => builder.no_proxy(),
@@ -88,6 +104,8 @@ mod tests {
         set_proxy(ProxyMode::None);
         // 不 panic 且可构建即达成直连语义；reqwest 无 API 读取已设代理，
         // 行为由集成路径（系统代理环境下测试套件全绿）背书。
+        // 这条同时是 crypto provider 安装的回归点：漏了 ensure_crypto_provider()
+        // 时 build() 会在 reqwest 内部 panic（rustls-no-provider + 无 provider）。
         assert!(client_builder().build().is_ok());
     }
 }

@@ -10,7 +10,12 @@ tokio = { version = "1", features = ["full"] }
 # targets (e.g. aarch64-unknown-linux-gnu via `cross`) build without a matching
 # libssl-dev. default-features=false removes default-tls; charset/http2/
 # system-proxy are re-added to preserve prior runtime behaviour.
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "charset", "http2", "system-proxy"] }
+# 0.13: `rustls-tls` was renamed to `rustls`, and the rustls root features were
+# removed in favour of rustls-platform-verifier (system trust store; the Docker
+# image installs ca-certificates). We take `rustls-no-provider` so the crypto
+# provider stays the `ring` one pinned below instead of the new aws-lc default.
+# `query`/`form` became opt-in features: wechat.rs uses `.query()`.
+reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "stream", "rustls-no-provider", "charset", "http2", "system-proxy", "query"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
