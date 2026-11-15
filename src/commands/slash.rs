@@ -1301,8 +1301,19 @@ pub fn flatten_model_refs(config: &Config) -> Vec<String> {
     ids.into_iter().cloned().collect()
 }
 
-/// `/provider`：列出模型目录，当前模型标 `*`
+/// `/provider`：列出模型目录，当前模型标 `*`。
+///
+/// 行格式紧凑成 `序号. id @provider`，服务端 model 名与 id 不同才补 `(model)`——
+/// 目录允许不同 provider 挂同名 model，所以 provider 必须显式可见；
+/// kind 不打印（列表只收 kind = chat，逐行相同是纯噪声）。
 async fn list_providers(agent: &Agent) -> String {
+    // 必须在拿 live_config 读锁**之前**取：current_model_ref 内部也要读同一把锁，
+    // tokio RwLock write-preferring，锁内重入读有死锁风险。
+    let current_ref = agent.current_model_ref().await;
+    let current_label = match agent.provider_snapshot().await {
+        Some(p) => p.label(),
+        None => String::new(),
+    };
     let live_arc = agent.live_config();
     let live = live_arc.read().await;
     let refs = flatten_model_refs(&live);
@@ -1313,35 +1324,43 @@ async fn list_providers(agent: &Agent) -> String {
         return "no enabled models — every catalog entry has enabled = false ([model.<id>].enabled)"
             .into();
     }
-    let current_label = match agent.provider_snapshot().await {
-        Some(p) => p.label(),
-        None => String::new(),
-    };
     let mut out = String::from("models:\n");
     let mut current_listed = false;
     for (i, r) in refs.iter().enumerate() {
         let entry = &live.models[r];
-        let mark = if entry.model == current_label {
+        let mark = if current_ref.as_deref() == Some(r.as_str()) {
             current_listed = true;
             " *"
         } else {
             ""
         };
+        let server_model = if entry.model == *r {
+            String::new()
+        } else {
+            format!(" ({})", entry.model)
+        };
         out.push_str(&format!(
-            "{}. {} ({}; {}){}\n",
+            "{}. {} @{}{}{}\n",
             i + 1,
             r,
-            entry.model,
-            entry.kind.as_str(),
+            entry.provider,
+            server_model,
             mark,
         ));
     }
-    // 当前模型本身被 enabled = false 隐藏时，上面不会有 `*`——不说明的话像模型丢了
-    if !current_listed && !current_label.is_empty() {
-        out.push_str(&format!(
-            "(current model '{current_label}' is hidden: enabled = false. \
-             /provider [--temp] <model_id> still switches to it explicitly)\n"
-        ));
+    // 当前模型本身被 enabled = false 隐藏（或已从目录移除）时上面不会有 `*`——
+    // 不说明的话像模型丢了
+    if !current_listed {
+        let hint = current_ref
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some(current_label).filter(|s| !s.is_empty()));
+        if let Some(h) = hint {
+            out.push_str(&format!(
+                "(current model '{h}' is not listed: enabled = false or kind != \"chat\". \
+                 /provider [--temp] <model_id> still switches to it explicitly)\n"
+            ));
+        }
     }
     out.push_str("usage: /provider [--temp] <num> | /provider [--temp] <model_id>");
     out.push_str("   (default persists to [agent].model; --temp switches in memory only)");
@@ -1440,6 +1459,9 @@ async fn switch_provider(agent: &mut Agent, arg: &str) -> Result<String> {
         }
     }
     agent.reload_provider(Some(provider)).await;
+    // 记录切换到的目录 id：`reload_provider` 会清空该记录（热保存以配置为准），
+    // 所以必须在其后写入。`--temp` 也写——`/provider` 的 `*` 要跟随实际生效的模型。
+    agent.set_active_model_ref(model_ref.as_str()).await;
     tracing::info!(model = %model_ref, persist, "provider switched at runtime");
     let suffix = if persist { "" } else { " (temporary)" };
     // 默认持久化保持既有消息格式 `[switched to X]`，临时切换追加 `(temporary)` 标注。
@@ -1858,11 +1880,26 @@ mod tests {
     async fn test_provider_list_marks_current() {
         let agent = test_agent(test_config()).await;
         let out = list_providers(&agent).await;
-        assert!(out.contains("1. big (big-model; chat) *"), "{out}");
-        assert!(out.contains("small (small-model; chat)"), "{out}");
-        assert!(!out.contains("small (small-model; chat) *"));
-        // 当前模型在列表里时不该有「hidden」补充说明
-        assert!(!out.contains("is hidden"));
+        assert!(out.contains("1. big @a (big-model) *"), "{out}");
+        assert!(out.contains("small @b (small-model)"), "{out}");
+        assert!(!out.contains("small @b (small-model) *"));
+        // 当前模型在列表里时不该有「not listed」补充说明
+        assert!(!out.contains("is not listed"));
+    }
+
+    #[tokio::test]
+    async fn test_provider_list_marks_only_current_when_model_name_shared() {
+        // 目录允许不同 provider 挂同名服务端模型（openai/gpt-4o vs openrouter/openai/gpt-4o）：
+        // `*` 必须按条目 id 判定，按 model 名比对会同时点亮两行
+        let mut cfg = test_config();
+        let mut twin = cfg.models.get("big").unwrap().clone();
+        twin.provider = "b".into();
+        cfg.models.insert("big-twin".into(), twin);
+        let agent = test_agent(cfg).await;
+        let out = list_providers(&agent).await;
+        assert!(out.contains("big @a (big-model) *"), "{out}");
+        assert!(out.contains("big-twin @b (big-model)"), "{out}");
+        assert!(!out.contains("big-twin @b (big-model) *"), "{out}");
     }
 
     #[tokio::test]
@@ -1872,9 +1909,9 @@ mod tests {
         cfg.models.get_mut("big").unwrap().enabled = false;
         let agent = test_agent(cfg).await;
         let out = list_providers(&agent).await;
-        assert!(!out.contains("big (big-model"), "disabled 模型不进列表");
+        assert!(!out.contains("big @a"), "disabled 模型不进列表");
         assert!(
-            out.contains("current model 'big-model' is hidden: enabled = false"),
+            out.contains("current model 'big' is not listed: enabled = false"),
             "missing hidden-current note:\n{out}"
         );
     }
@@ -1929,6 +1966,20 @@ mod tests {
         switch_provider(&mut agent, "big").await.unwrap();
         let p = agent.provider_snapshot().await.unwrap();
         assert_eq!(p.kind(), "provider");
+    }
+
+    #[tokio::test]
+    async fn test_provider_list_star_follows_temp_switch() {
+        // `--temp` 不落盘：`*` 必须跟随运行时记录（active_model_ref），而非配置值
+        let mut agent = test_agent(test_config()).await;
+        switch_provider(&mut agent, "--temp 2").await.unwrap();
+        let out = list_providers(&agent).await;
+        assert!(!out.contains("big @a (big-model) *"), "{out}");
+        assert_eq!(
+            out.lines().filter(|l| l.ends_with(" *")).count(),
+            1,
+            "exactly one row must be starred:\n{out}"
+        );
     }
 
     #[tokio::test]

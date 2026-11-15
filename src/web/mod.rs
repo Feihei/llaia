@@ -3337,6 +3337,12 @@ model = "qwen"
             idx.contains("snapshot_db_interval_hours"),
             "index.html missing runtime snapshot settings rows (stale embed?)"
         );
+        // 模型名下必须带 provider（`id @provider`）：目录允许不同 provider 挂同名 model，
+        // 裸 id 在两个下拉里无从区分。helper 在 app.js、调用点在下拉模板。
+        assert!(
+            idx.contains("modelLabel(") && idx.contains("modelFullLabel("),
+            "index.html missing provider-qualified model labels (stale embed?)"
+        );
 
         let js = StaticAsset::get("app.js")
             .expect("app.js embedded")
@@ -3346,6 +3352,10 @@ model = "qwen"
         assert!(
             js.contains("channelCards"),
             "app.js missing channelCards metadata (stale embed?)"
+        );
+        assert!(
+            js.contains("modelLabel") && js.contains("suggestModelId"),
+            "app.js missing model label/id-suggestion helpers (stale embed?)"
         );
         assert!(
             js.contains("checkingUpdate")

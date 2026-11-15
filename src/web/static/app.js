@@ -1433,11 +1433,28 @@ function llaiaApp() {
       const pid = d.provider;
       if (!pid || !this.cfg.provider[pid]) { alert('Select a provider first.'); return; }
       if (this.isServiceProvider(pid)) { alert('Search/service providers cannot host models.'); return; }
-      const id = (d.id || '').trim();
+      let id = (d.id || '').trim();
       if (!id) { alert('Enter a model id.'); return; }
-      if (this.cfg.model[id]) { alert('Model already exists: ' + id); return; }
       const serverModel = (d.model || '').trim();
       if (!serverModel) { alert('Enter the server-side model name.'); return; }
+      // id 冲突：probe 拾取会把 id 自动填成 server model 名，第二个 provider 挂同一模型时
+      // 必然撞名。同 provider 同模型 = 重复添加，拦住；跨 provider = 建议 provider 限定 id，
+      // 否则目录里两条同名模型只能靠 `@provider` 后缀区分，选错就是走错端点/凭据。
+      if (this.cfg.model[id]) {
+        const own = this.cfg.model[id];
+        if (own.provider === pid && own.model === serverModel) {
+          alert('Model already added: ' + id + ' (' + pid + ' · ' + serverModel + ').');
+          return;
+        }
+        const sugg = this.suggestModelId(pid, serverModel);
+        const ok = confirm(
+          'Model id "' + id + '" is taken by ' + own.provider + ' · ' + own.model + '.\n\n' +
+          'Add this one as "' + sugg + '" instead? (both stay visible as `id @provider`)'
+        );
+        if (!ok) return;
+        id = sugg;
+        d.id = sugg;
+      }
       const kind = d.kind || 'chat';
       // anthropic/gemini 仅 chat（Config::load 同样校验，这里提前拦截给出行内提示）
       if (this.effectiveType(pid) !== 'openai_compatible' && kind !== 'chat') {
@@ -1582,6 +1599,32 @@ function llaiaApp() {
     // enabled = false 的模型不列出（只管可发现性；显式当前值由下拉的 "(current)" 兜底）。
     modelRefs() {
       return this.kindModelRefs('chat');
+    },
+    // 模型显示名（紧凑）：`id @provider`。
+    // 目录允许不同 provider 挂同名 server model（openai/gpt-4o vs openrouter/openai/gpt-4o），
+    // 裸 id 在两个下拉里长得一样、来源不同，选错只能靠猜——provider 必须显式可见。
+    modelLabel(ref) {
+      const m = (this.cfg.model || {})[ref];
+      return m && m.provider ? ref + ' @' + m.provider : ref;
+    },
+    // hover 全量信息：provider · server model（与 id 相同则省略）· 非 chat 的 kind
+    modelFullLabel(ref) {
+      const m = (this.cfg.model || {})[ref];
+      if (!m) return ref;
+      let s = ref + ' — ' + m.provider;
+      if (m.model && m.model !== ref) s += ' · ' + m.model;
+      const kind = m.kind || 'chat';
+      if (kind !== 'chat') s += ' · ' + kind;
+      return s;
+    },
+    // 目录 id 冲突时建议的 provider 限定名：`<provider>-<server model>`，非标识符字符压成 '-'
+    // （server model 常带 '/' 和 ':'，如 openai/gpt-4o、qwen3:32b）
+    suggestModelId(pid, serverModel) {
+      const base = (pid + '-' + (serverModel || 'model')).replace(/[^A-Za-z0-9._-]+/g, '-');
+      let id = base;
+      let n = 2;
+      while (this.cfg.model && this.cfg.model[id]) id = base + '-' + n++;
+      return id;
     },
     // 按 kind 过滤目录（tts/image_gen 卡片的 model 下拉数据源）
     kindModelRefs(kind) {

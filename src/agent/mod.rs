@@ -105,6 +105,12 @@ pub struct Agent {
     /// 懒解析的模型上下文窗口缓存，跟随活动 provider（见 `context_size_now`）。
     /// `reload_provider` 命中时清空，使运行时切换/热保存后窗口随新模型重算。
     resolved_context_size: Arc<RwLock<Option<usize>>>,
+    /// 当前生效的模型目录 id（`[model.<id>]` 的 key），供 `/provider` 列表打 `*`。
+    /// 不能拿 `Provider::label()`（= 服务端 model 名）比对：目录允许不同 provider 挂同名
+    /// model（`openai/gpt-4o` 与 `openrouter/openai/gpt-4o`），按名字比对会同时命中多行。
+    /// `None` = 回落到 `[agent.<alias>].model` 的配置值（启动态 / 热重载后）；
+    /// `reload_provider` 会清空（热保存配置后以配置为准），`/provider --temp` 也会写入。
+    active_model_ref: Arc<RwLock<Option<String>>>,
     pub context_threshold: f64,
     pub max_iterations: u32,
     /// 单个工具结果文本的最大字符数（非图片内容），超限截断兜底。
@@ -345,6 +351,8 @@ impl Agent {
             config: Arc::new(config.clone()),
             live_config: Arc::new(RwLock::new(config.clone())),
             resolved_context_size: Arc::new(RwLock::new(None)),
+            // None = 以 [agent.<alias>].model 为准；/provider 切换时才写入实际 id
+            active_model_ref: Arc::new(RwLock::new(None)),
             system_prompt_base: String::new(),
             system_has_tool_instructions: false,
             agents_md_prompt: String::new(),
@@ -514,6 +522,28 @@ impl Agent {
         *guard = new_provider;
         // tokio RwLock 不会 poison，直接解引用 guard 覆盖即可（无需 unwrap）
         *self.resolved_context_size.write().await = None;
+        // 同一通路也承载 WebUI 热保存配置：此时以 [agent.<alias>].model 为准，
+        // 清掉运行时切换记录（/provider 若需保留自己的 id，会在调用后重新 set）。
+        *self.active_model_ref.write().await = None;
+    }
+
+    /// 当前生效的模型目录 id。
+    /// 运行时切换过（含 `/provider --temp`）返回记录值；否则回落到 `[agent.<alias>].model`。
+    /// 空串（未配置模型）视为 None。
+    pub async fn current_model_ref(&self) -> Option<String> {
+        if let Some(r) = self.active_model_ref.read().await.clone() {
+            return Some(r);
+        }
+        let live = self.live_config.read().await;
+        live.agent
+            .get(&self.alias)
+            .map(|a| a.model.trim().to_string())
+            .filter(|m| !m.is_empty())
+    }
+
+    /// 记录运行时切到的模型 id（`/provider` 成功构建 provider 后调用）。
+    pub async fn set_active_model_ref(&self, model_ref: impl Into<String>) {
+        *self.active_model_ref.write().await = Some(model_ref.into());
     }
 
     /// 解析当前活动 provider 的模型上下文窗口大小（tokens），懒执行并缓存。
@@ -728,6 +758,7 @@ impl Agent {
             thinking_intent: self.thinking_intent,
             live_config: self.live_config.clone(),
             resolved_context_size: self.resolved_context_size.clone(),
+            active_model_ref: self.active_model_ref.clone(),
             system_prompt_base: self.system_prompt_base.clone(),
             system_has_tool_instructions: self.system_has_tool_instructions,
             agents_md_prompt: self.agents_md_prompt.clone(),

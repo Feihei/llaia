@@ -828,10 +828,10 @@
                   <select x-model="a.model" x-init="$nextTick(() => { $el.value = a.model || ''; })">
                     <option value="" :disabled="!!a.model">— select a model —</option>
                     <template x-if="a.model && !modelRefs().includes(a.model)">
-                      <option :value="a.model" x-text="a.model + ' (current)'"></option>
+                      <option :value="a.model" :title="modelFullLabel(a.model)" x-text="modelLabel(a.model) + ' (current)'"></option>
                     </template>
                     <template x-for="ref in modelRefs()" :key="ref">
-                      <option :value="ref" x-text="ref"></option>
+                      <option :value="ref" :title="modelFullLabel(ref)" x-text="modelLabel(ref)"></option>
                     </template>
                   </select>
                 </div>
@@ -840,8 +840,8 @@
                   <div style="flex:1">
                     <div class="tag-list">
                       <template x-for="(fb, i) in (a.fallback || [])" :key="fb">
-                        <span class="tag">
-                          <span x-text="fb"></span>
+                        <span class="tag" :title="modelFullLabel(fb)">
+                          <span x-text="modelLabel(fb)"></span>
                           <button class="tag-remove" type="button" :title="'remove ' + fb" @click="removeFallback(alias, i)">×</button>
                         </span>
                       </template>
@@ -850,7 +850,7 @@
                       <select x-model="fallbackDraft[alias]">
                         <option value="">— add fallback model —</option>
                         <template x-for="ref in modelRefs()" :key="ref">
-                          <option :value="ref" x-text="ref"
+                          <option :value="ref" :title="modelFullLabel(ref)" x-text="modelLabel(ref)"
                                   :disabled="(a.fallback || []).includes(ref) || ref === a.model"></option>
                         </template>
                       </select>
@@ -962,10 +962,10 @@
               <select x-model="cfg.tools.tts.model">
                 <option value="">— none —</option>
                 <template x-if="cfg.tools.tts.model && !ttsModelRefs().includes(cfg.tools.tts.model)">
-                  <option :value="cfg.tools.tts.model" x-text="cfg.tools.tts.model + ' (current)'"></option>
+                  <option :value="cfg.tools.tts.model" :title="modelFullLabel(cfg.tools.tts.model)" x-text="modelLabel(cfg.tools.tts.model) + ' (current)'"></option>
                 </template>
                 <template x-for="r in ttsModelRefs()" :key="r">
-                  <option :value="r" x-text="r"></option>
+                  <option :value="r" :title="modelFullLabel(r)" x-text="modelLabel(r)"></option>
                 </template>
               </select>
             </div>
@@ -976,10 +976,10 @@
               <select x-model="cfg.tools.image_gen.model">
                 <option value="">— none —</option>
                 <template x-if="cfg.tools.image_gen.model && !imageModelRefs().includes(cfg.tools.image_gen.model)">
-                  <option :value="cfg.tools.image_gen.model" x-text="cfg.tools.image_gen.model + ' (current)'"></option>
+                  <option :value="cfg.tools.image_gen.model" :title="modelFullLabel(cfg.tools.image_gen.model)" x-text="modelLabel(cfg.tools.image_gen.model) + ' (current)'"></option>
                 </template>
                 <template x-for="r in imageModelRefs()" :key="r">
-                  <option :value="r" x-text="r"></option>
+                  <option :value="r" :title="modelFullLabel(r)" x-text="modelLabel(r)"></option>
                 </template>
               </select>
             </div>
