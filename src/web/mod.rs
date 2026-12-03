@@ -3489,4 +3489,26 @@ model = "qwen"
             "app.js missing runProbe method (probeModels fix was reverted?)"
         );
     }
+
+    /// 版本漂移自检的基线必须是**页面内存态**（serverStartedAt）。
+    /// 旧实现把进程启动时刻写进 localStorage，那是跨页面全局的：serve 冷启动会用
+    /// `--open` 开一个新页面，新页面的 JS 本来就来自新进程，却因为和上一轮进程的
+    /// 时间戳对不上而每次都弹 "Server was rebuilt — this page is running outdated code"
+    /// （2026-12-02 用户反馈）。正确语义：只有**本页存活期内**进程换过才提示。
+    #[test]
+    fn test_build_freshness_baseline_is_page_local() {
+        let js = StaticAsset::get("app.js")
+            .expect("app.js embedded")
+            .data
+            .to_vec();
+        let js = String::from_utf8(js).expect("app.js utf8");
+        assert!(
+            js.contains("serverStartedAt"),
+            "app.js missing in-memory freshness baseline (stale embed?)"
+        );
+        assert!(
+            !js.contains("localStorage.setItem('llaia_started_at'"),
+            "freshness baseline written to localStorage again — serve --open 每次冷启动都会误报页面过时"
+        );
+    }
 }

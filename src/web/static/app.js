@@ -150,6 +150,10 @@ function llaiaApp() {
     shutdownMsg: '',
     // serve 冷启动后老页面仍跑旧 JS 的提示条（checkBuildFreshness 置位）
     buildStale: false,
+    // 本页首次连上时锁定的进程启动时刻（undefined = 尚未取到基线）。
+    // 只在**页面存活期内**变号才算过时：serve 每次冷启动都会自动开新页面，
+    // 那份 JS 就是新进程发的，跨页面留存基线（旧实现用 localStorage）必然每次启动误报。
+    serverStartedAt: undefined,
     // update check
     updateCheckInfo: null,
     checkingUpdate: false,
@@ -789,17 +793,25 @@ function llaiaApp() {
     // 版本漂移自检：serve 冷启动（cargo run / 重开进程）后，老页面只经 WS 重连
     // 续命、仍跑旧 JS——界面看着活着，新功能（如审批卡片改进）全部静默失效
     // （2026-10-16 实测：页面多日未重载，审批卡片永远不出现，只能 /ok+steer）。
-    // 对比 /api/status 的进程启动时刻与 localStorage 记录，变号即提示刷新；
-    // 进程内 /api/restart 不变号，不误报。老页面没有本方法，只能手动刷新一次
-    // 自愈；刷新后该检查永久生效。
+    // 判据：WS 连上时取 /api/status 的进程启动时刻，与**本页**首次连上的基线比较，
+    // 页面存活期内变号即提示刷新；进程内 /api/restart 不变号，不误报。
+    // 基线必须放内存（不能像旧实现那样存 localStorage）：serve 启动会用 --open
+    // 打开新页面，新页面的 JS 本来就来自新进程，跨页面比对只会每次启动都误报
+    // "Server was rebuilt"（2026-12-02 反馈修复）。
     async checkBuildFreshness() {
       try {
         const r = await fetch('/api/status?token=' + encodeURIComponent(this.token));
         if (!r.ok) return;
         const s = await r.json();
-        const prev = localStorage.getItem('llaia_started_at');
-        if (prev && Number(prev) !== Number(s.started_at)) this.buildStale = true;
-        localStorage.setItem('llaia_started_at', s.started_at);
+        const started = Number(s.started_at);
+        if (!Number.isFinite(started)) return;
+        if (this.serverStartedAt === undefined) {
+          this.serverStartedAt = started;
+          // 清理旧实现留下的跨页面基线，避免日后被误读
+          try { localStorage.removeItem('llaia_started_at'); } catch (e) { /* 隐私模式 */ }
+        } else if (this.serverStartedAt !== started) {
+          this.buildStale = true;
+        }
       } catch (e) { /* 服务不可达时静默，WS onclose 已有断线提示 */ }
     },
 
