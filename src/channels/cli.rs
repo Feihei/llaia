@@ -537,12 +537,14 @@ pub async fn build_single_agent(
         } else {
             None
         };
+    let grant_store = crate::security::GrantStore::load(config_dir);
     let guard_ctx = Arc::new(crate::security::GuardCtx {
         store: snapshot_store,
         // 统一锚 main 家目录（子 agent 的 ctx 也守主家 sessions.db 与 A0 文件）
         home: crate::security::main_home(config_dir),
         root: config_dir.join("snapshots"),
         config_dir: config_dir.to_path_buf(),
+        grants: Some(grant_store.clone()),
     });
     // web_fetch 出站闸门（ADR-0033 L4）：每 agent 一份实例（允许清单同源配置、
     // 已批准集共享同一个 web_domains.json，并发追加 benign）。
@@ -658,6 +660,7 @@ pub async fn build_single_agent(
                 extractor,
                 web_fetch_gate.clone(),
             )?
+            .with_grants(Some(grant_store.clone()))
         }),
         Arc::new(
             MemoryWrite::new(memory_path.clone(), user_path.clone(), is_main)

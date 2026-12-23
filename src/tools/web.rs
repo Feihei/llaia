@@ -51,6 +51,8 @@ pub struct WebFetch {
     extractor: Option<Arc<dyn Extractor>>,
     /// 出站域名闸门（允许清单 + 首访批准集）
     gate: Arc<WebFetchGate>,
+    /// 作用域持久授权（Host 授权与 gate 批准集同为放行来源）
+    grants: Option<Arc<crate::security::GrantStore>>,
 }
 
 impl WebFetch {
@@ -70,7 +72,14 @@ impl WebFetch {
             max_chars,
             extractor,
             gate,
+            grants: None,
         })
+    }
+
+    /// 注入作用域持久授权存储（与 GuardCtx 共享同一 Arc）。
+    pub fn with_grants(mut self, grants: Option<Arc<crate::security::GrantStore>>) -> Self {
+        self.grants = grants;
+        self
     }
 
     fn truncate(&self, text: &str) -> String {
@@ -122,9 +131,9 @@ impl Tool for WebFetch {
         self.fetch(url).await
     }
 
-    /// 批准豁免入口（`/ok` 后）：SSRF 仍无条件常开（不涉可用性取舍）；域名
-    /// 闸门豁免——用户已见完整 URL 并批准。批准即登记持久化（trusted_dirs
-    /// 同款：首次访问新域名的审批产物）。
+    /// 批准豁免入口（`/ok` 后）：SSRF 仍无条件常开（不涉可用性取舍）；
+    /// 域名闸门豁免——用户已见完整 URL 并批准。授权记忆由 `/ok` 解析层按
+    /// once/session/always 作用域登记到 GrantStore（本入口不自行持久化）。
     async fn execute_approved(
         &self,
         args: &Value,
@@ -136,9 +145,6 @@ impl Tool for WebFetch {
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("missing 'url'"))?;
         ssrf_check(url).await?;
-        if let Some(host) = url_host(url) {
-            self.gate.approve(&host);
-        }
         self.fetch(url).await
     }
 }
@@ -205,7 +211,15 @@ impl WebFetch {
         let Some(host) = url_host(url) else {
             return Ok(()); // 无 host 的畸形 URL 交给 fetch 自然报错
         };
-        let ok = if crate::security::is_interactive_channel(channel) {
+        let ok = if let Some(grants) = &self.grants {
+            if grants.permits_host(&host) {
+                true
+            } else if crate::security::is_interactive_channel(channel) {
+                self.gate.permits(&host)
+            } else {
+                self.gate.allowed_contains(&host)
+            }
+        } else if crate::security::is_interactive_channel(channel) {
             self.gate.permits(&host)
         } else {
             self.gate.allowed_contains(&host)

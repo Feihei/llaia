@@ -13,6 +13,8 @@ pub struct ApprovalRequest<'a> {
     pub summary: &'a str,
     /// 操作是否落在 workspace / 受信目录内
     pub within_workspace: bool,
+    /// 若选 session/always 将记住的作用域授权（单行展示）
+    pub grant_label: Option<&'a str>,
 }
 
 /// 一次 ask_user 待回答问题的展示信息（与 `ApprovalRequest` 同族的事件时刻快照）。
@@ -155,12 +157,14 @@ pub async fn run_turn(
                                 tool_name,
                                 summary,
                                 within_workspace,
+                                grant_label,
                             } => {
                                 sink.on_approval_request(&ApprovalRequest {
                                     id: &id,
                                     tool_name: &tool_name,
                                     summary: &summary,
                                     within_workspace,
+                                    grant_label: grant_label.as_deref(),
                                 })
                                 .await
                             }

@@ -412,6 +412,7 @@ function llaiaApp() {
                 tool_name: a.tool_name,
                 summary: a.summary,
                 within_workspace: a.within_workspace,
+                grant_label: a.grant_label || null,
                 instance: inst,
                 state: 'pending',
               });
@@ -432,13 +433,14 @@ function llaiaApp() {
       } catch (e) { /* 非致命：卡片保持 live 流状态 */ }
       this.updateTitle();
     },
-    // 批准/拒绝：按钮不新增协议，只是把 /ok <id> / /deny <id> 变成一次点击
-    //（后端把该帧翻译成同样的斜杠命令，走同一条 Resume 续跑通路）。
-    resolveApproval(m, approve) {
+    // 批准/拒绝：按钮不新增协议，只是把 /ok <id> [session|always] / /deny <id>
+    // 变成一次点击（后端把该帧翻译成同样的斜杠命令，走同一条 Resume 续跑通路）。
+    resolveApproval(m, approve, scope = 'once') {
       if (m.state !== 'pending') return;
       // 审批注册在哪个实例的 gate 上就回哪个实例（卡片自带归属；旧卡片退回当前面板）
       const inst = m.instance || this.activeInstance;
       const frame = { type: 'approval', id: m.id, approve: !!approve, instance: inst };
+      if (approve && scope && scope !== 'once') frame.scope = scope;
       if (this.wsOpen()) {
         this.ws.send(JSON.stringify(frame));
         this.perBusy[inst] = true; // 解析后会启动续跑 turn（与手敲 /ok 一致）
@@ -450,6 +452,7 @@ function llaiaApp() {
         if (this.authed) this.connectWs();
       }
       m.state = approve ? 'approved' : 'denied';
+      if (approve && scope && scope !== 'once') m.remember = scope;
       this.scrollBottom();
     },
 
@@ -890,6 +893,7 @@ function llaiaApp() {
               tool_name: ev.tool_name,
               summary: ev.summary,
               within_workspace: ev.within_workspace,
+              grant_label: ev.grant_label || null,
               instance: inst,
               state: 'pending',
             });

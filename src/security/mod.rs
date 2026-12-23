@@ -13,9 +13,11 @@
 //! [`crate::agent::approval`]，不参与策略判定。
 
 pub mod egress;
+pub mod grants;
 pub mod guard;
 pub mod policy;
 
 pub use egress::{ssrf_check, url_host, WebFetchGate};
+pub use grants::{describe_grants, Grant, GrantPersistence, GrantStore};
 pub use guard::{main_home, GuardCtx};
 pub use policy::{is_interactive_channel, Decision, Effect, PermissionMode, PolicyContext, Reason};

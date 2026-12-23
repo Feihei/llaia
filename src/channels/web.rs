@@ -51,6 +51,8 @@ pub enum WebEvent {
         tool_name: String,
         summary: String,
         within_workspace: bool,
+        /// 若选 session/always 将记住的作用域授权（None = 不可记忆）
+        grant_label: Option<String>,
     },
     /// ask_user 待回答问题（聊天流内渲染为问题卡片；选项按钮/自定义输入
     /// 等价于 /answer <id> <text> 文本命令）
@@ -224,6 +226,7 @@ impl OutputSink for WebSink {
             tool_name: req.tool_name.into(),
             summary: req.summary.into(),
             within_workspace: req.within_workspace,
+            grant_label: req.grant_label.map(str::to_string),
         })
         .await;
     }
@@ -289,6 +292,8 @@ pub struct ChatIn {
     pub id: Option<String>,
     /// kind == "approval" 时是批准(true)还是拒绝(false)
     pub approve: Option<bool>,
+    /// kind == "approval" 时的授权保留范围："once"（缺省）/ "session" / "always"
+    pub scope: Option<String>,
     /// 目标实例（ADR-0032 T7）：缺省 main；未知实例按需 spawn（幂等）
     pub instance: Option<String>,
 }
@@ -410,7 +415,11 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
                                 let mut text = match chat.kind.as_str() {
                                     "approval" => match (chat.id.as_deref(), chat.approve) {
                                         (Some(id), Some(approve)) if !id.is_empty() => {
-                                            approval_frame_command(id, approve)
+                                            approval_frame_command(
+                                                id,
+                                                approve,
+                                                chat.scope.as_deref(),
+                                            )
                                         }
                                         _ => {
                                             tracing::warn!(
@@ -589,12 +598,19 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
     write_task.abort();
 }
 
-/// 审批卡片按钮帧 → 等价的斜杠命令文本（`/ok <id>` / `/deny <id>`）。
+/// 审批卡片按钮帧 → 等价的斜杠命令文本（`/ok <id> [session|always]` / `/deny <id>`）。
 ///
 /// 抽成纯函数是为了可测：这段映射是「卡片按钮」与「手敲 /ok」同源同路的唯一保证，
 /// 一旦有人在这里加了新分支，测试会立刻发现两条通路已经分叉。
-fn approval_frame_command(id: &str, approve: bool) -> String {
-    format!("/{} {}", if approve { "ok" } else { "deny" }, id)
+fn approval_frame_command(id: &str, approve: bool, scope: Option<&str>) -> String {
+    if !approve {
+        return format!("/deny {id}");
+    }
+    match scope {
+        Some("session") => format!("/ok {id} session"),
+        Some("always") => format!("/ok {id} always"),
+        _ => format!("/ok {id}"),
+    }
 }
 
 /// 手写事件的路由规则：main 直发（向后兼容协议形态），任务实例包一层
@@ -1067,9 +1083,22 @@ mod tests {
     /// 只是 /ok /deny 的另一个入口。
     #[test]
     fn test_approval_frame_maps_to_slash_command() {
-        assert_eq!(approval_frame_command("ap7", true), "/ok ap7");
-        assert_eq!(approval_frame_command("ap7", false), "/deny ap7");
-        assert_eq!(approval_frame_command("q3", true), "/ok q3");
+        assert_eq!(approval_frame_command("ap7", true, None), "/ok ap7");
+        assert_eq!(
+            approval_frame_command("ap7", true, Some("session")),
+            "/ok ap7 session"
+        );
+        assert_eq!(
+            approval_frame_command("ap7", true, Some("always")),
+            "/ok ap7 always"
+        );
+        // deny 忽略 scope
+        assert_eq!(
+            approval_frame_command("ap7", false, Some("always")),
+            "/deny ap7"
+        );
+        assert_eq!(approval_frame_command("q3", true, None), "/ok q3");
+        assert_eq!(approval_frame_command("q3", false, None), "/deny q3");
     }
 
     /// 前端帧形状：{type:"approval", id, approve}（text/images 缺省）。
@@ -1093,6 +1122,7 @@ mod tests {
             tool_name: "terminal".into(),
             summary: "rm -rf build".into(),
             within_workspace: false,
+            grant_label: Some("terminal paths in /tmp".into()),
         };
         let json = serde_json::to_string(&ev).unwrap();
         assert!(json.contains(r#""type":"approval""#), "{json}");
@@ -1112,6 +1142,7 @@ mod tests {
             tool_name: "file_write",
             summary: "/etc/hosts",
             within_workspace: true,
+            grant_label: Some("file access in /etc"),
         })
         .await;
         match rx.recv().await.unwrap() {
@@ -1120,11 +1151,13 @@ mod tests {
                 tool_name,
                 summary,
                 within_workspace,
+                grant_label,
             } => {
                 assert_eq!(id, "ap9");
                 assert_eq!(tool_name, "file_write");
                 assert_eq!(summary, "/etc/hosts");
                 assert!(within_workspace);
+                assert_eq!(grant_label.as_deref(), Some("file access in /etc"));
             }
             other => panic!("expected Approval, got {other:?}"),
         }
@@ -1147,6 +1180,7 @@ mod tests {
             tool_name: "terminal",
             summary: "powershell -Command ...",
             within_workspace: false,
+            grant_label: None,
         })
         .await;
         // A：先是流式 chunk（点发），随后是广播的 Approval

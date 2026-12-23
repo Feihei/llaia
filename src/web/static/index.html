@@ -164,14 +164,20 @@
                   <span class="approval-id" x-text="m.id"></span>
                 </div>
                 <div class="approval-summary" x-text="m.summary"></div>
+                <div class="approval-grant" x-show="m.state === 'pending' && m.grant_label"
+                     x-text="'Remember as: ' + m.grant_label"></div>
                 <div class="approval-actions" x-show="m.state === 'pending'">
                   <!-- busy 期间禁用：后端在 turn 运行中会回 Busy 拒绝该帧（与普通消息同口径），
                        禁掉比"点了被弹窗拒绝、卡片却已显示已批准"诚实 -->
-                  <button type="button" class="approval-btn approval-btn--ok" :disabled="busy" @click="resolveApproval(m, true)">Approve</button>
+                  <button type="button" class="approval-btn approval-btn--ok" :disabled="busy" @click="resolveApproval(m, true, 'once')">Approve once</button>
+                  <button type="button" class="approval-btn approval-btn--allow" x-show="m.grant_label"
+                          :title="m.grant_label" :disabled="busy" @click="resolveApproval(m, true, 'session')">Allow session</button>
+                  <button type="button" class="approval-btn approval-btn--allow" x-show="m.grant_label"
+                          :title="m.grant_label" :disabled="busy" @click="resolveApproval(m, true, 'always')">Always allow</button>
                   <button type="button" class="approval-btn approval-btn--deny" :disabled="busy" @click="resolveApproval(m, false)">Deny</button>
                 </div>
                 <div class="approval-verdict" x-show="m.state !== 'pending'"
-                     x-text="m.state === 'approved' ? '✓ approved'
+                     x-text="m.state === 'approved' ? (m.remember ? '✓ approved · ' + m.remember : '✓ approved')
                        : m.state === 'denied' ? '✗ denied'
                        : 'already resolved elsewhere'"></div>
               </div>

@@ -69,7 +69,40 @@ pub async fn try_handle(
             }
         }
         "/ok" | "/deny" => {
-            let mut id_arg = args.trim().to_string();
+            let approve = cmd_lc == "/ok";
+            let tokens: Vec<&str> = args.split_whitespace().collect();
+            let mut id_arg = String::new();
+            let mut persistence = crate::security::GrantPersistence::Once;
+            if approve {
+                match tokens.as_slice() {
+                    [] => {}
+                    [only]
+                        if crate::security::GrantPersistence::parse(only).is_some() =>
+                    {
+                        persistence = crate::security::GrantPersistence::parse(only)
+                            .unwrap_or(persistence);
+                    }
+                    [id] => id_arg = (*id).to_string(),
+                    [id, scope] => match crate::security::GrantPersistence::parse(scope) {
+                        Some(p) => {
+                            id_arg = (*id).to_string();
+                            persistence = p;
+                        }
+                        None => {
+                            return Ok(SlashOutcome::Handled(
+                                "usage: /ok [<id>] [once|session|always]".into(),
+                            ))
+                        }
+                    },
+                    _ => {
+                        return Ok(SlashOutcome::Handled(
+                            "usage: /ok [<id>] [once|session|always]".into(),
+                        ))
+                    }
+                }
+            } else {
+                id_arg = tokens.first().copied().unwrap_or("").to_string();
+            }
             if id_arg.is_empty() {
                 // 无 id（裸 /ok 或 /deny）：绝大多数时候交互式频道一次只有一条待审批，
                 // 自动选唯一的 Approval；多条或没有时给明确提示，不猜测。
@@ -91,8 +124,7 @@ pub async fn try_handle(
                     }
                 }
             }
-            let approve = cmd_lc == "/ok";
-            match resolve_approval(agent, &id_arg, approve).await {
+            match resolve_approval(agent, &id_arg, approve, persistence).await {
                 Ok(Some(ApprovalOutcome::Resume { notice, message })) => {
                     Ok(SlashOutcome::Resume { notice, message })
                 }
@@ -187,6 +219,7 @@ pub async fn try_handle(
                             "cli",
                             &agent.alias,
                             false,
+                            Vec::new(),
                         )
                         .await;
                     let prompt = format_move_prompt(&target);
@@ -747,6 +780,7 @@ async fn resolve_approval(
     agent: &mut Agent,
     id: &str,
     approve: bool,
+    persistence: crate::security::GrantPersistence,
 ) -> Result<Option<ApprovalOutcome>> {
     let pending = agent.approval_gate.take(id).await;
     let pending = match pending {
@@ -822,6 +856,19 @@ async fn resolve_approval(
         }
     };
 
+    // 作用域持久授权：批准且选择 session/always 时，把 pending 推导出的 grants
+    // 写入 GrantStore（session 内存 / always 落盘 grants.json）。
+    let mut remembered = false;
+    if approve
+        && persistence != crate::security::GrantPersistence::Once
+        && !pending.grants.is_empty()
+    {
+        if let Some(grants) = agent.asset_guard.as_ref().and_then(|g| g.grants.as_deref()) {
+            grants.add_many(&pending.grants, persistence);
+            remembered = true;
+        }
+    }
+
     let result = if approve {
         // 批准豁免入口：terminal / file_* 跳过 workspace 白名单（ADR-0020：/ok 即
         // 执行真实操作），否则批准的越界操作会在执行层被二次拒绝、审批形同虚设。
@@ -873,9 +920,14 @@ async fn resolve_approval(
     }
 
     let notice = format!(
-        "[{}] {}",
+        "[{}] {}{}",
         if approve { "approved" } else { "denied" },
-        pending.tool_name
+        pending.tool_name,
+        if remembered {
+            format!(" (remembered for {})", persistence.as_str())
+        } else {
+            String::new()
+        }
     );
     // 裸结果会以 role='user' 落库，WebUI 会话回放里与真人发言无法区分（2026-09-11 用户反馈）。
     // 带标记前缀：人看得出这是工具结果，模型也能识别"这是执行产物而非用户新指令"
@@ -2141,6 +2193,7 @@ mod tests {
                 "web",
                 "main",
                 true,
+                Vec::new(),
             )
             .await;
         let out = try_handle("/ok", &mut agent, None).await.unwrap();
@@ -2157,6 +2210,86 @@ mod tests {
             }
             other => panic!("unexpected outcome: {:?}", other),
         }
+    }
+
+    #[tokio::test]
+    async fn test_ok_scope_persists_grant() {
+        struct NoteTool;
+        #[async_trait::async_trait]
+        impl crate::tools::Tool for NoteTool {
+            fn name(&self) -> &str {
+                "note"
+            }
+            fn description(&self) -> &str {
+                "test tool"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn execute(
+                &self,
+                _args: &serde_json::Value,
+                _channel: &str,
+            ) -> anyhow::Result<String> {
+                Ok("did the thing".into())
+            }
+        }
+        let grants = crate::security::GrantStore::in_memory();
+        let mut agent = test_agent(test_config()).await;
+        agent.asset_guard = Some(std::sync::Arc::new(crate::security::GuardCtx {
+            store: None,
+            home: "/tmp/llaia-test/workspace".into(),
+            root: "/tmp/llaia-test/snapshots".into(),
+            config_dir: "/tmp/llaia-test".into(),
+            grants: Some(grants.clone()),
+        }));
+        agent.tools.register(std::sync::Arc::new(NoteTool));
+        let grant = crate::security::Grant::Tool {
+            name: "note".into(),
+        };
+
+        // once：不记忆
+        let id = agent
+            .approval_gate
+            .register(
+                "note",
+                &serde_json::json!({}),
+                "call-1",
+                "web",
+                "main",
+                true,
+                vec![grant.clone()],
+            )
+            .await;
+        let out = try_handle(&format!("/ok {id}"), &mut agent, None)
+            .await
+            .unwrap();
+        assert!(matches!(out, SlashOutcome::Resume { .. }));
+        assert!(!grants.permits_tool("note"));
+
+        // always：记录并持久（内存 store 里可查）
+        let id = agent
+            .approval_gate
+            .register(
+                "note",
+                &serde_json::json!({}),
+                "call-2",
+                "web",
+                "main",
+                true,
+                vec![grant.clone()],
+            )
+            .await;
+        let out = try_handle(&format!("/ok {id} always"), &mut agent, None)
+            .await
+            .unwrap();
+        match out {
+            SlashOutcome::Resume { notice, .. } => {
+                assert!(notice.contains("remembered for always"), "{notice}")
+            }
+            other => panic!("unexpected outcome: {:?}", other),
+        }
+        assert!(grants.permits_tool("note"));
     }
 
     #[tokio::test]

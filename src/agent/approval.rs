@@ -4,7 +4,7 @@
 //! 把 Ask 裁决变成待确认请求、渲染提示，并让 `/ok` `/deny` 解析后续跑。
 //! 审批门控独立于 agent 锁，以便非 CLI 频道也能在不死锁的情况下解析。
 
-use crate::security::PolicyContext;
+use crate::security::{Grant, PolicyContext};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -44,6 +44,8 @@ pub struct PendingApproval {
     pub created_at: u64,
     /// 超时秒数（kind==Question 时有效；0 = 不超时）
     pub timeout_secs: u64,
+    /// 本次审批若选 session/always 将记住的作用域授权（空 = 不可记忆）
+    pub grants: Vec<Grant>,
 }
 
 /// 审批门控：保存当前待确认请求。独立锁，避免与 agent 锁相互阻塞。
@@ -95,6 +97,7 @@ impl ApprovalGate {
     }
 
     /// 注册一条待确认（操作）请求，返回 id
+    #[allow(clippy::too_many_arguments)]
     pub async fn register(
         &self,
         tool_name: &str,
@@ -103,6 +106,7 @@ impl ApprovalGate {
         channel: &str,
         agent_alias: &str,
         within_workspace: bool,
+        grants: Vec<Grant>,
     ) -> String {
         let n = self.counter.fetch_add(1, Ordering::Relaxed) + 1;
         let id = format!("ap{}-{}", self.nonce, n);
@@ -119,6 +123,7 @@ impl ApprovalGate {
             choices: None,
             created_at: Self::now_secs(),
             timeout_secs: 0,
+            grants,
         };
         self.inner.lock().await.insert(id.clone(), pending);
         id
@@ -149,6 +154,7 @@ impl ApprovalGate {
             choices,
             created_at: Self::now_secs(),
             timeout_secs,
+            grants: Vec::new(),
         };
         self.inner.lock().await.insert(id.clone(), pending);
         id
@@ -303,7 +309,7 @@ pub fn format_approval_prompt(
         _ => format!("target: {}", summary),
     };
     format!(
-        "\n🔐 Requesting approval to execute `{}` ({})\n   {}\n   workspace: {}\n   Reply `/ok` to approve or `/deny` to reject.\n",
+        "\n🔐 Requesting approval to execute `{}` ({})\n   {}\n   workspace: {}\n   Reply `/ok` to approve once, `/ok <id> session|always` to remember, or `/deny` to reject.\n",
         tool_name,
         scope,
         target,

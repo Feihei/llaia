@@ -22,6 +22,8 @@ pub struct GuardCtx {
     pub root: PathBuf,
     /// 配置根目录：基础设施文件（config.toml/.env/mcp.toml/trusted_dirs.json）锚点
     pub config_dir: PathBuf,
+    /// 作用域持久授权（会话 + 持久两层）：策略层与 file/terminal/web_fetch 执行层共用
+    pub grants: Option<Arc<crate::security::grants::GrantStore>>,
 }
 
 impl GuardCtx {

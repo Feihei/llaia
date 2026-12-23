@@ -220,6 +220,8 @@ pub async fn execute_tool_calls(
             // 需要审批：注册 pending + 提示用户 + 占位结果，本轮推迟
             Effect::Ask => {
                 let within_workspace = decision.within_workspace;
+                let grants = policy.approval_grants(tool.as_ref(), &call.arguments, &decision);
+                let grant_label = crate::security::describe_grants(&grants);
                 deferred = true;
                 let id = gate
                     .register(
@@ -229,6 +231,7 @@ pub async fn execute_tool_calls(
                         channel,
                         agent_alias,
                         within_workspace,
+                        grants,
                     )
                     .await;
                 let prompt = format_approval_prompt(
@@ -255,6 +258,7 @@ pub async fn execute_tool_calls(
                                 &call.arguments,
                             ),
                             within_workspace,
+                            grant_label: grant_label.clone(),
                         })
                         .await;
                 }

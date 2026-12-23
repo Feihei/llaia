@@ -84,7 +84,7 @@ impl WebFetchGate {
 }
 
 /// 域名匹配：精确或子域后缀，大小写不敏感，容忍尾点。
-fn domain_matches(host: &str, entry: &str) -> bool {
+pub(crate) fn domain_matches(host: &str, entry: &str) -> bool {
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
     let entry = entry.trim().trim_end_matches('.').to_ascii_lowercase();
     if entry.is_empty() {

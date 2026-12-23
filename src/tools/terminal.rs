@@ -97,16 +97,24 @@ impl Terminal {
         // 第一层：shell 包装拒绝
         path_guard::check_shell_wrappers(command)?;
 
-        // 第二层 + 第三层：路径白名单（workspace ∪ 受信目录）+ 黑名单兜底
-        // （skills 目录作只读放行）
-        path_guard::validate_command_paths_in_scope(
+        // 第二层 + 第三层：路径白名单（workspace ∪ 受信目录 ∪ 已授权目录前缀）
+        // + 黑名单兜底（skills 目录作只读放行）
+        let result = path_guard::validate_command_paths_in_scope(
             command,
             workspace,
             trusted,
             self.skills_dir.as_deref(),
-        )?;
-
-        Ok(())
+        );
+        if result.is_ok() {
+            return Ok(());
+        }
+        if let Some(grants) = self.guard.as_ref().and_then(|g| g.grants.as_deref()) {
+            if grants.command_paths_covered(command, workspace, trusted, self.skills_dir.as_deref())
+            {
+                return Ok(());
+            }
+        }
+        result
     }
 }
 

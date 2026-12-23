@@ -50,6 +50,8 @@ pub enum TurnEvent {
         summary: String,
         /// 操作是否落在 workspace / 受信目录内（卡片范围标注）
         within_workspace: bool,
+        /// 若选 session/always 将记住的作用域授权（单行展示；None = 不可记忆）
+        grant_label: Option<String>,
     },
     /// ask_user 待回答问题已注册（ADR-0022）：WebUI 据此在聊天流内渲染问题卡片
     /// （问题文本 + 可选选项按钮 + 自定义答案输入）。仅交互频道注册时发送，

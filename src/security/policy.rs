@@ -18,6 +18,7 @@
 
 use crate::path_guard;
 use crate::security::egress::{url_host, WebFetchGate};
+use crate::security::grants::{self, Grant, GrantStore};
 use crate::security::guard::GuardCtx;
 use crate::tools::{Tool, ToolKind};
 use serde_json::Value;
@@ -213,25 +214,103 @@ pub struct PolicyContext {
 }
 
 impl PolicyContext {
-    /// 操作是否落在 workspace ∪ 受信目录 ∪ skills（或其工具声明的域）内。
-    pub fn within_scope(&self, kind: ToolKind, args: &Value) -> bool {
+    fn grants(&self) -> Option<&GrantStore> {
+        self.guard.as_ref().and_then(|g| g.grants.as_deref())
+    }
+
+    /// 操作是否落在 workspace ∪ 受信目录 ∪ skills（或其工具声明的域 / 已授权作用域）内。
+    pub fn within_scope(&self, tool_name: &str, kind: ToolKind, args: &Value) -> bool {
         match kind {
             ToolKind::ReadOnly | ToolKind::Internal | ToolKind::Egress => true,
-            ToolKind::Opaque => false,
+            ToolKind::Opaque => self
+                .grants()
+                .map(|g| g.permits_tool(tool_name))
+                .unwrap_or(false),
             ToolKind::FileWrite => {
                 let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                path_guard::validate_path_in_scope(&self.workspace, &self.trusted, p, None).is_ok()
+                if path_guard::validate_path_in_scope(&self.workspace, &self.trusted, p, None)
+                    .is_ok()
+                {
+                    return true;
+                }
+                self.grants()
+                    .and_then(|g| g.resolve_file_path("file", &self.workspace, p))
+                    .is_some()
             }
             ToolKind::Shell => {
                 let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                path_guard::validate_command_paths_in_scope(
+                if path_guard::validate_command_paths_in_scope(
                     cmd,
                     &self.workspace,
                     &self.trusted,
                     self.skills_dir.as_deref(),
                 )
                 .is_ok()
+                {
+                    return true;
+                }
+                self.grants()
+                    .map(|g| {
+                        g.command_paths_covered(
+                            cmd,
+                            &self.workspace,
+                            &self.trusted,
+                            self.skills_dir.as_deref(),
+                        )
+                    })
+                    .unwrap_or(false)
             }
+        }
+    }
+
+    /// 为一次 Ask 裁决推导「始终允许 / 本次会话」将记住的作用域授权。
+    /// 只对可作用域化的原因生成；硬边界/read-only 档/Delete Guard 界外删除不生成。
+    pub fn approval_grants(
+        &self,
+        tool: &dyn Tool,
+        args: &Value,
+        decision: &Decision,
+    ) -> Vec<Grant> {
+        if self.mode == PermissionMode::ReadOnly {
+            return Vec::new();
+        }
+        let kind = tool.kind();
+        match &decision.reason {
+            Reason::EgressFirstVisit { host } => vec![Grant::Host { host: host.clone() }],
+            Reason::InlineInterpreter => {
+                let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                grants::command_prefix(cmd)
+                    .map(|prefix| vec![Grant::Command { prefix }])
+                    .unwrap_or_default()
+            }
+            Reason::OutsideScope => match kind {
+                ToolKind::FileWrite => {
+                    let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    grants::file_directory_grant(&self.workspace, p)
+                        .into_iter()
+                        .collect()
+                }
+                ToolKind::Shell => {
+                    let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                    let mut out = grants::terminal_directory_grants(
+                        cmd,
+                        &self.workspace,
+                        &self.trusted,
+                        self.skills_dir.as_deref(),
+                    );
+                    if out.is_empty() {
+                        if let Some(prefix) = grants::command_prefix(cmd) {
+                            out.push(Grant::Command { prefix });
+                        }
+                    }
+                    out
+                }
+                ToolKind::Opaque => vec![Grant::Tool {
+                    name: tool.name().to_string(),
+                }],
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
         }
     }
 
@@ -300,7 +379,7 @@ impl PolicyContext {
     /// 统一裁决入口。`channel` 决定交互/非交互收口；异步 SSRF 校验留在执行层。
     pub fn decide(&self, tool: &dyn Tool, args: &Value, channel: &str) -> Decision {
         let kind = tool.kind();
-        let within = self.within_scope(kind, args);
+        let within = self.within_scope(tool.name(), kind, args);
 
         // 1) 硬边界：Deny 永远最先，不吃 yolo/delegate 豁免。
         if let Some(reason) = self.hard_boundary(kind, args) {
@@ -312,11 +391,16 @@ impl PolicyContext {
             if let Some(gate) = &self.web_fetch_gate {
                 let host = args.get("url").and_then(|v| v.as_str()).and_then(url_host);
                 if let Some(host) = host {
+                    let grant_ok = self
+                        .grants()
+                        .map(|g| g.permits_host(&host))
+                        .unwrap_or(false);
                     if !is_interactive_channel(channel) {
-                        if !gate.allowed_contains(&host) {
+                        if !gate.allowed_contains(&host) && !grant_ok {
                             return Decision::deny(Reason::EgressNotAllowed { host }, true);
                         }
-                    } else if self.mode != PermissionMode::Yolo && !gate.permits(&host) {
+                    } else if self.mode != PermissionMode::Yolo && !gate.permits(&host) && !grant_ok
+                    {
                         return Decision::ask(Reason::EgressFirstVisit { host }, true);
                     }
                 }
@@ -362,9 +446,14 @@ impl PolicyContext {
                 }
             }
             let cron_inline_exempt = self.cron_allow_inline && channel.starts_with("cron:");
+            let command_granted = self
+                .grants()
+                .map(|g| g.permits_command(cmd))
+                .unwrap_or(false);
             if reason.is_none()
                 && self.inline_gate
                 && !cron_inline_exempt
+                && !command_granted
                 && path_guard::is_inline_interpreter_command(cmd)
             {
                 reason = Some(Reason::InlineInterpreter);
@@ -495,7 +584,7 @@ mod tests {
             ..ws_ctx(dir.path())
         };
         let cmd = format!("cat {}", dir.path().join("notes.txt").display());
-        assert!(ctx.within_scope(ToolKind::Shell, &json!({ "command": cmd })));
+        assert!(ctx.within_scope("terminal", ToolKind::Shell, &json!({ "command": cmd })));
     }
 
     #[test]
@@ -513,15 +602,23 @@ mod tests {
             ..ws_ctx(&current_ws)
         };
         let file_in_trusted = trusted.join("doc.md").to_string_lossy().replace('\\', "/");
-        assert!(ctx.within_scope(ToolKind::FileWrite, &json!({ "path": file_in_trusted })));
+        assert!(ctx.within_scope(
+            "file_write",
+            ToolKind::FileWrite,
+            &json!({ "path": file_in_trusted })
+        ));
         let cmd = format!("ls {}", trusted_dir.path().join("sub").display());
-        assert!(ctx.within_scope(ToolKind::Shell, &json!({ "command": cmd })));
+        assert!(ctx.within_scope("terminal", ToolKind::Shell, &json!({ "command": cmd })));
         let outside = other_dir
             .path()
             .join("../elsewhere.txt")
             .to_string_lossy()
             .replace('\\', "/");
-        assert!(!ctx.within_scope(ToolKind::FileWrite, &json!({ "path": outside })));
+        assert!(!ctx.within_scope(
+            "file_write",
+            ToolKind::FileWrite,
+            &json!({ "path": outside })
+        ));
     }
 
     #[test]
@@ -531,7 +628,7 @@ mod tests {
         let quoted = ws.to_string_lossy().replace('\\', "/");
         let cmd = format!("cd \"{}\" && ls -la", quoted);
         let ctx = ws_ctx(ws);
-        assert!(ctx.within_scope(ToolKind::Shell, &json!({ "command": cmd })));
+        assert!(ctx.within_scope("terminal", ToolKind::Shell, &json!({ "command": cmd })));
     }
 
     #[test]
@@ -908,6 +1005,7 @@ mod tests {
                 home: home.clone(),
                 root: config_dir.join("snapshots"),
                 config_dir: config_dir.clone(),
+                grants: None,
             })),
             forbidden_home: None,
             is_main: false,
@@ -936,5 +1034,149 @@ mod tests {
         assert!(d
             .deny_message("file_write", "cli")
             .contains("read-only for task instances"));
+    }
+
+    fn ctx_with_grants(ws: &Path, grants: Arc<GrantStore>) -> PolicyContext {
+        PolicyContext {
+            guard: Some(Arc::new(GuardCtx {
+                store: None,
+                home: ws.join("home"),
+                root: ws.join("snapshots"),
+                config_dir: ws.join("cfg"),
+                grants: Some(grants),
+            })),
+            ..ws_ctx(ws)
+        }
+    }
+
+    #[test]
+    fn test_file_directory_grant_allows_and_is_tool_scoped() {
+        let ws_dir = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let grants = GrantStore::in_memory();
+        let ctx = ctx_with_grants(ws_dir.path(), grants.clone());
+        let stub = ToolStub {
+            name: "file_write",
+            kind: ToolKind::FileWrite,
+        };
+        let target = out_dir.path().join("a.txt");
+        let args = json!({ "path": target.to_string_lossy(), "content": "x" });
+        let d = ctx.decide(&stub, &args, "cli");
+        assert_eq!(d.effect, Effect::Ask);
+        let g = ctx.approval_grants(&stub, &args, &d);
+        assert!(!g.is_empty());
+        grants.add_many(&g, crate::security::GrantPersistence::Session);
+        assert_eq!(ctx.decide(&stub, &args, "cli").effect, Effect::Allow);
+        // 工具族隔离：terminal 目录授权不覆盖 file_write
+        let other = GrantStore::in_memory();
+        other.add(
+            Grant::Directory {
+                tool: "terminal".into(),
+                root: out_dir.path().to_string_lossy().into_owned(),
+            },
+            crate::security::GrantPersistence::Session,
+        );
+        let ctx2 = ctx_with_grants(ws_dir.path(), other);
+        assert_eq!(ctx2.decide(&stub, &args, "cli").effect, Effect::Ask);
+    }
+
+    #[test]
+    fn test_terminal_directory_grant_and_inline_command_grant() {
+        let ws_dir = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let target = out_dir.path().join("data.txt");
+        let grants = GrantStore::in_memory();
+        let mut ctx = ctx_with_grants(ws_dir.path(), grants.clone());
+        let stub = ToolStub {
+            name: "terminal",
+            kind: ToolKind::Shell,
+        };
+        let args = json!({ "command": format!("cat {}", target.display()) });
+        let d = ctx.decide(&stub, &args, "cli");
+        assert_eq!(d.effect, Effect::Ask);
+        let g = ctx.approval_grants(&stub, &args, &d);
+        assert!(matches!(g[0], Grant::Directory { .. }));
+        grants.add_many(&g, crate::security::GrantPersistence::Session);
+        assert_eq!(ctx.decide(&stub, &args, "cli").effect, Effect::Allow);
+
+        // T3 内联：命令前缀授权后免审
+        ctx.inline_gate = true;
+        let inline = json!({ "command": "python -c \"print(1)\"" });
+        let d = ctx.decide(&stub, &inline, "cli");
+        assert_eq!(d.effect, Effect::Ask);
+        let g = ctx.approval_grants(&stub, &inline, &d);
+        assert_eq!(
+            g,
+            vec![Grant::Command {
+                prefix: "python -c".into()
+            }]
+        );
+        grants.add_many(&g, crate::security::GrantPersistence::Session);
+        assert_eq!(ctx.decide(&stub, &inline, "cli").effect, Effect::Allow);
+    }
+
+    #[test]
+    fn test_directory_grant_does_not_bypass_delete_guard() {
+        let ws_dir = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        std::fs::write(out_dir.path().join("a.txt"), b"x").unwrap();
+        let grants = GrantStore::in_memory();
+        let mut ctx = ctx_with_grants(ws_dir.path(), grants.clone());
+        ctx.delete_guard = true;
+        let stub = ToolStub {
+            name: "terminal",
+            kind: ToolKind::Shell,
+        };
+        let args = json!({ "command": format!("ls {}", out_dir.path().display()) });
+        let d = ctx.decide(&stub, &args, "cli");
+        let g = ctx.approval_grants(&stub, &args, &d);
+        grants.add_many(&g, crate::security::GrantPersistence::Session);
+        // 同目录 ls 放行，但 rm 仍被 Delete Guard 拦住（界外删除永不授权）
+        assert_eq!(ctx.decide(&stub, &args, "cli").effect, Effect::Allow);
+        let rm = json!({ "command": format!("rm {}", out_dir.path().join("a.txt").display()) });
+        let d = ctx.decide(&stub, &rm, "cli");
+        assert_eq!(d.effect, Effect::Ask);
+        assert!(ctx.approval_grants(&stub, &rm, &d).is_empty());
+    }
+
+    #[test]
+    fn test_mcp_tool_and_host_grants() {
+        let ws_dir = tempfile::tempdir().unwrap();
+        let grants = GrantStore::in_memory();
+        let mut ctx = ctx_with_grants(ws_dir.path(), grants.clone());
+        let mcp = ToolStub {
+            name: "filesystem__read_file",
+            kind: ToolKind::Opaque,
+        };
+        let d = ctx.decide(&mcp, &json!({}), "cli");
+        assert_eq!(d.effect, Effect::Ask);
+        let g = ctx.approval_grants(&mcp, &json!({}), &d);
+        assert_eq!(
+            g,
+            vec![Grant::Tool {
+                name: "filesystem__read_file".into()
+            }]
+        );
+        grants.add_many(&g, crate::security::GrantPersistence::Session);
+        assert_eq!(ctx.decide(&mcp, &json!({}), "cli").effect, Effect::Allow);
+
+        let gate = Arc::new(WebFetchGate::new(Vec::new()));
+        ctx.web_fetch_gate = Some(gate);
+        let web = ToolStub {
+            name: "web_fetch",
+            kind: ToolKind::Egress,
+        };
+        let args = json!({ "url": "https://example.com/x" });
+        let d = ctx.decide(&web, &args, "web");
+        assert_eq!(d.effect, Effect::Ask);
+        let g = ctx.approval_grants(&web, &args, &d);
+        assert_eq!(
+            g,
+            vec![Grant::Host {
+                host: "example.com".into()
+            }]
+        );
+        grants.add_many(&g, crate::security::GrantPersistence::Session);
+        assert_eq!(ctx.decide(&web, &args, "web").effect, Effect::Allow);
     }
 }

@@ -294,7 +294,15 @@ impl FileWrite {
             path_guard::resolve_approved_path(&ws, path)?
         } else {
             let trusted = self.trusted.read().await.clone();
-            path_guard::validate_path_in_scope(&ws, &trusted, path, None)?
+            match path_guard::validate_path_in_scope(&ws, &trusted, path, None) {
+                Ok(p) => p,
+                Err(e) => self
+                    .guard
+                    .as_ref()
+                    .and_then(|g| g.grants.as_deref())
+                    .and_then(|gr| gr.resolve_file_path("file", &ws, path))
+                    .ok_or(e)?,
+            }
         };
         if self.is_main {
             let subagent_dir = ws.join("subagent");
@@ -386,7 +394,15 @@ impl FileEdit {
             path_guard::resolve_approved_path(&ws, path)?
         } else {
             let trusted = self.trusted.read().await.clone();
-            path_guard::validate_path_in_scope(&ws, &trusted, path, None)?
+            match path_guard::validate_path_in_scope(&ws, &trusted, path, None) {
+                Ok(p) => p,
+                Err(e) => self
+                    .guard
+                    .as_ref()
+                    .and_then(|g| g.grants.as_deref())
+                    .and_then(|gr| gr.resolve_file_path("file", &ws, path))
+                    .ok_or(e)?,
+            }
         };
         if self.is_main {
             let subagent_dir = ws.join("subagent");
