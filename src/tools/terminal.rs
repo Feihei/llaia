@@ -97,6 +97,31 @@ impl Terminal {
         // 第一层：shell 包装拒绝
         path_guard::check_shell_wrappers(command)?;
 
+        // 只读命令：外部路径访问降级为审计放行（黑名单前缀仍硬拒；
+        // 快照/基础设施守卫由 run() 的 GuardCtx 检查继续兜底）。
+        if crate::security::readonly::is_readonly_command(command) {
+            for token in path_guard::extract_path_tokens(command) {
+                if token == "/" {
+                    continue;
+                }
+                if path_guard::hits_blacklist(&path_guard::convert_msys_path(&token)) {
+                    anyhow::bail!(
+                        "path {:?} matches dangerous blacklist prefix. {}",
+                        token,
+                        path_guard::HARD_BOUNDARY_NOTICE
+                    );
+                }
+                if let Some(guard) = &self.guard {
+                    if let Ok(resolved) = path_guard::resolve_approved_path(workspace, &token) {
+                        if let Some(msg) = guard.deny_read(&resolved, &token) {
+                            anyhow::bail!("{msg}");
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
         // 第二层 + 第三层：路径白名单（workspace ∪ 受信目录 ∪ 已授权目录前缀）
         // + 黑名单兜底（skills 目录作只读放行）
         let result = path_guard::validate_command_paths_in_scope(
@@ -629,8 +654,15 @@ mod tests {
     fn test_path_outside_workspace_blocked() {
         let (_g, ws) = make_workspace();
         let t = term("none", ws.clone());
-        // /etc/passwd 命中黑名单
-        assert!(t.check_path_safety("cat /etc/passwd", &ws, &[]).is_err());
+        // 写/变更类命令越界仍拒绝
+        assert!(t
+            .check_path_safety("touch /outside/evil.txt", &ws, &[])
+            .is_err());
+        assert!(t.check_path_safety("rm /outside/a.txt", &ws, &[]).is_err());
+        // 纯只读命令越界降级为审计放行（黑名单前缀仍拒）
+        assert!(t
+            .check_path_safety("cat /outside/readonly.txt", &ws, &[])
+            .is_ok());
     }
 
     #[test]
@@ -695,12 +727,14 @@ mod tests {
         let outside = TempDir::new().unwrap();
         let secret = outside.path().join("secret.txt");
         std::fs::write(&secret, "approved-content").unwrap();
-        // 正斜杠路径：Git Bash / sh 都能吃（Windows 反斜杠会被 bash 当转义符）
-        let path_arg = secret.to_string_lossy().replace('\\', "/");
-        let cmd = format!("cat {path_arg}");
+        // 反斜杠路径在 Git Bash / sh 下会被当转义，统一换正斜杠
+        let src = secret.to_string_lossy().replace('\\', "/");
+        let dst = ws.path().join("copied.txt");
+        let dst_arg = dst.to_string_lossy().replace('\\', "/");
+        let cmd = format!("cp {src} {dst_arg}");
         let t = term("blacklist", ws.path().to_path_buf());
 
-        // 未批准：越界拒绝
+        // 未批准越界写命令拒绝
         let err = t
             .execute(&serde_json::json!({ "command": cmd }), "cli")
             .await
@@ -708,12 +742,13 @@ mod tests {
             .to_string();
         assert!(err.contains("outside workspace"), "{err}");
 
-        // 批准豁免：放行并真实执行
+        // 批准后：命令实际执行
         let out = t
             .execute_approved(&serde_json::json!({ "command": cmd }), "cli", None)
             .await
             .expect("approved out-of-workspace command should run");
-        assert!(out.contains("approved-content"), "{out}");
+        let _ = out;
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "approved-content");
     }
 
     /// 批准豁免不放松灾难前缀黑名单：`C:\Windows` 等前缀即使人审放行也拒绝。

@@ -593,24 +593,33 @@ pub async fn build_single_agent(
         }
     }
     let mut all_tools: Vec<Arc<dyn Tool>> = vec![
-        Arc::new(FileRead::new(
-            workspace_root.clone(),
-            trusted_dirs.clone(),
-            is_main,
-            Some(skills_dir.clone()),
-        )),
-        Arc::new(FileList::new(
-            workspace_root.clone(),
-            trusted_dirs.clone(),
-            is_main,
-            Some(skills_dir.clone()),
-        )),
-        Arc::new(FileGrep::new(
-            workspace_root.clone(),
-            trusted_dirs.clone(),
-            is_main,
-            Some(skills_dir.clone()),
-        )),
+        Arc::new(
+            FileRead::new(
+                workspace_root.clone(),
+                trusted_dirs.clone(),
+                is_main,
+                Some(skills_dir.clone()),
+            )
+            .with_guard(Some(guard_ctx.clone())),
+        ),
+        Arc::new(
+            FileList::new(
+                workspace_root.clone(),
+                trusted_dirs.clone(),
+                is_main,
+                Some(skills_dir.clone()),
+            )
+            .with_guard(Some(guard_ctx.clone())),
+        ),
+        Arc::new(
+            FileGrep::new(
+                workspace_root.clone(),
+                trusted_dirs.clone(),
+                is_main,
+                Some(skills_dir.clone()),
+            )
+            .with_guard(Some(guard_ctx.clone())),
+        ),
         // 只读 sqlite 查询（查 sessions.db 等）：Windows 无 sqlite3 CLI，
         // python -c 内联被 T3 拦，内置 READ_ONLY 连接是唯一稳定通路
         Arc::new(crate::tools::sqlite_query::SqliteQuery::new(

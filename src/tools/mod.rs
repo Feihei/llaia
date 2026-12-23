@@ -24,6 +24,7 @@ pub mod web;
 
 /// 工具的资源形态声明（策略层据此判定作用域与限制，不再按工具名硬编码）：
 /// - `ReadOnly`：无副作用（requires_confirm=false 的工具默认归此类）；
+/// - `FileRead`：只读文件工具（file_read/file_list/file_grep），越界访问降级为审计；
 /// - `Internal`：副作用默认落在 assistant 作用域内的普通工具（记忆/技能/媒体等）；
 /// - `FileWrite`：按 `path` 参数做工作区作用域与资产守卫校验（file_write/file_edit）；
 /// - `Shell`：任意命令执行，走路径提取 / T3 / Delete Guard；
@@ -32,6 +33,7 @@ pub mod web;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolKind {
     ReadOnly,
+    FileRead,
     Internal,
     FileWrite,
     Shell,

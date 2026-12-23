@@ -15,6 +15,8 @@ pub struct FileRead {
     is_main: bool,
     /// skills 目录（<config_dir>/skills）：SKILL.md 特殊放行用，None 时不放行
     skills_dir: Option<PathBuf>,
+    /// 资产守卫（外部只读降级时阻止读取受保护资产）
+    guard: Option<Arc<GuardCtx>>,
 }
 pub struct FileWrite {
     workspace: Arc<RwLock<PathBuf>>,
@@ -44,7 +46,13 @@ impl FileRead {
             trusted,
             is_main,
             skills_dir,
+            guard: None,
         }
+    }
+
+    pub fn with_guard(mut self, guard: Option<Arc<GuardCtx>>) -> Self {
+        self.guard = guard;
+        self
     }
 }
 impl FileWrite {
@@ -170,6 +178,34 @@ fn extra_readable_for_main(workspace: &Path) -> Option<PathBuf> {
     Some(workspace.join("subagent"))
 }
 
+/// 只读工具路径解析：作用域内正常校验；越界时降级为审计放行
+/// （`resolve_approved_path` 仍拦危险黑名单/变量展开，`guard.deny_read` 拦 A0/A1/A2）。
+/// 返回 `(resolved, external)`。
+fn resolve_read_path(
+    workspace: &Path,
+    trusted: &[PathBuf],
+    path: &str,
+    extra: Option<&Path>,
+    guard: Option<&GuardCtx>,
+    allow_external: bool,
+) -> Result<(PathBuf, bool)> {
+    match path_guard::validate_path_in_scope(workspace, trusted, path, extra) {
+        Ok(p) => Ok((p, false)),
+        Err(e) => {
+            if !allow_external {
+                return Err(e);
+            }
+            let resolved = path_guard::resolve_approved_path(workspace, path)?;
+            if let Some(guard) = guard {
+                if let Some(msg) = guard.deny_read(&resolved, path) {
+                    anyhow::bail!("{msg}");
+                }
+            }
+            Ok((resolved, true))
+        }
+    }
+}
+
 #[async_trait]
 impl Tool for FileRead {
     fn name(&self) -> &str {
@@ -186,6 +222,9 @@ impl Tool for FileRead {
             },
             "required": ["path"]
         })
+    }
+    fn kind(&self) -> ToolKind {
+        ToolKind::FileRead
     }
     async fn execute(&self, args: &Value, _channel: &str) -> Result<String> {
         self.run(args, false).await
@@ -229,7 +268,15 @@ impl FileRead {
                 None
             };
             let trusted = self.trusted.read().await.clone();
-            path_guard::validate_path_in_scope(&ws, &trusted, path, extra.as_deref())?
+            resolve_read_path(
+                &ws,
+                &trusted,
+                path,
+                extra.as_deref(),
+                self.guard.as_deref(),
+                self.is_main,
+            )?
+            .0
         };
         let content = tokio::fs::read_to_string(&resolved)
             .await
@@ -460,6 +507,7 @@ pub struct FileList {
     trusted: Arc<RwLock<Vec<PathBuf>>>,
     is_main: bool,
     skills_dir: Option<PathBuf>,
+    guard: Option<Arc<GuardCtx>>,
 }
 
 /// 条目输出上限：防深目录（node_modules 类）刷爆上下文
@@ -479,7 +527,13 @@ impl FileList {
             trusted,
             is_main,
             skills_dir,
+            guard: None,
         }
+    }
+
+    pub fn with_guard(mut self, guard: Option<Arc<GuardCtx>>) -> Self {
+        self.guard = guard;
+        self
     }
 
     async fn run(&self, args: &Value) -> Result<String> {
@@ -503,7 +557,15 @@ impl FileList {
                     None
                 };
                 let trusted = self.trusted.read().await.clone();
-                path_guard::validate_path_in_scope(&ws, &trusted, path, extra.as_deref())?
+                resolve_read_path(
+                    &ws,
+                    &trusted,
+                    path,
+                    extra.as_deref(),
+                    self.guard.as_deref(),
+                    self.is_main,
+                )?
+                .0
             }
         };
         if !root.is_dir() {
@@ -627,6 +689,7 @@ pub struct FileGrep {
     trusted: Arc<RwLock<Vec<PathBuf>>>,
     is_main: bool,
     skills_dir: Option<PathBuf>,
+    guard: Option<Arc<GuardCtx>>,
 }
 
 /// 命中条数上限：防宽 pattern 刷爆上下文
@@ -664,7 +727,13 @@ impl FileGrep {
             trusted,
             is_main,
             skills_dir,
+            guard: None,
         }
+    }
+
+    pub fn with_guard(mut self, guard: Option<Arc<GuardCtx>>) -> Self {
+        self.guard = guard;
+        self
     }
 
     async fn run(&self, args: &Value) -> Result<String> {
@@ -683,12 +752,12 @@ impl FileGrep {
 
         let ws = self.workspace.read().await;
         // skills 目录特殊放行（同 FileRead/FileList 口径）
-        let root = match self
+        let (root, external) = match self
             .skills_dir
             .as_deref()
             .and_then(|d| crate::skill::loader::resolve_skill_path(d, &ws, path))
         {
-            Some(p) => p,
+            Some(p) => (p, false),
             None => {
                 let extra = if self.is_main {
                     extra_readable_for_main(&ws)
@@ -696,7 +765,14 @@ impl FileGrep {
                     None
                 };
                 let trusted = self.trusted.read().await.clone();
-                path_guard::validate_path_in_scope(&ws, &trusted, path, extra.as_deref())?
+                resolve_read_path(
+                    &ws,
+                    &trusted,
+                    path,
+                    extra.as_deref(),
+                    self.guard.as_deref(),
+                    self.is_main,
+                )?
             }
         };
         drop(ws);
@@ -732,6 +808,14 @@ impl FileGrep {
         for (rel, file) in &files {
             if total >= FILE_GREP_MAX_MATCHES || out.len() >= FILE_GREP_MAX_MATCHES {
                 break;
+            }
+            // 外部目录搜索：跳过受保护资产（A0/A1/A2），避免 grep 递归泄露
+            if external {
+                if let Some(guard) = &self.guard {
+                    if guard.deny_read(file, rel).is_some() {
+                        continue;
+                    }
+                }
             }
             let size = match tokio::fs::metadata(file).await {
                 Ok(m) => m.len(),
@@ -914,6 +998,9 @@ impl Tool for FileGrep {
             "required": ["pattern"]
         })
     }
+    fn kind(&self) -> ToolKind {
+        ToolKind::FileRead
+    }
     async fn execute(&self, args: &Value, _channel: &str) -> Result<String> {
         self.run(args).await
     }
@@ -935,6 +1022,9 @@ impl Tool for FileList {
                 "pattern": { "type": "string", "description": "Optional wildcard filter (* and ?) matched against relative paths; when present the listing is recursive." }
             }
         })
+    }
+    fn kind(&self) -> ToolKind {
+        ToolKind::FileRead
     }
     async fn execute(&self, args: &Value, _channel: &str) -> Result<String> {
         self.run(args).await
@@ -1310,14 +1400,12 @@ mod tests {
             .await;
         assert!(result.is_ok());
         assert!(result.unwrap().contains("secret"));
-        // 路径穿越到 skills 目录外仍拒绝
+        // 路径穿越到 skills 目录外：文件不存在仍报错
+        // （主 agent 的越界只读会降级为审计放行，但不存在路径自然失败）
         let escape = "demo/../../secret.txt";
         let result = tool.execute(&json!({"path": escape}), "cli").await;
-        assert!(
-            result.is_err(),
-            "path escape out of skills dir must be rejected"
-        );
-        // 未配 skills_dir 时 SKILL.md 也拒绝
+        assert!(result.is_err());
+        // 未配 skills_dir 时 SKILL.md 走主 agent 越界只读（审计放行）
         let tool_no_skills = FileRead::new(
             Arc::new(RwLock::new(root.path().join("workspace"))),
             Arc::new(RwLock::new(Vec::new())),
@@ -1330,7 +1418,22 @@ mod tests {
                 "cli",
             )
             .await;
-        assert!(result.is_err());
+        assert!(result.is_ok());
+        assert!(result.unwrap().contains("skill body"));
+        // 子 agent 仍不允许越界读（隔离保持）
+        let sub_tool = FileRead::new(
+            Arc::new(RwLock::new(root.path().join("workspace"))),
+            Arc::new(RwLock::new(Vec::new())),
+            false,
+            None,
+        );
+        assert!(sub_tool
+            .execute(
+                &json!({"path": skill_dir.join("SKILL.md").to_str().unwrap()}),
+                "cli",
+            )
+            .await
+            .is_err());
     }
 
     // ---------------- file_list ----------------
@@ -1429,13 +1532,26 @@ mod tests {
             .unwrap();
         assert!(out.contains("ref/data.json"), "{out}");
 
-        // skills 目录之外的界外路径仍拒绝
+        // 主 agent 越界目录列举降级为审计放行（非受保护目录）
         let outside = root.path().join("elsewhere");
         std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("note.txt"), "x").unwrap();
         let result = tool
             .execute(&json!({"path": outside.to_str().unwrap()}), "cli")
             .await;
-        assert!(result.is_err(), "界外目录列举必须拒绝");
+        assert!(result.is_ok(), "外部只读目录列举应放行: {result:?}");
+        assert!(result.unwrap().contains("note.txt"));
+        // 子 agent 仍拒绝越界
+        let sub_tool = FileList::new(
+            Arc::new(RwLock::new(root.path().join("workspace"))),
+            Arc::new(RwLock::new(Vec::new())),
+            false,
+            None,
+        );
+        assert!(sub_tool
+            .execute(&json!({"path": outside.to_str().unwrap()}), "cli")
+            .await
+            .is_err());
     }
 
     // ---------------- file_grep ----------------
@@ -1527,7 +1643,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_file_grep_out_of_scope_rejected() {
+    async fn test_file_grep_out_of_scope_downgraded_to_audit() {
         let ws = tempdir().unwrap();
         let outside = tempdir().unwrap();
         std::fs::write(outside.path().join("x.txt"), "hello\n").unwrap();
@@ -1543,7 +1659,80 @@ mod tests {
                 "cli",
             )
             .await;
-        assert!(result.is_err(), "界外搜索必须拒绝");
+        assert!(result.is_ok(), "主 agent 越界只读搜索应放行: {result:?}");
+        assert!(result.unwrap().contains("hello"));
+        // 子 agent 仍拒绝越界
+        let sub_tool = FileGrep::new(
+            Arc::new(RwLock::new(ws.path().to_path_buf())),
+            Arc::new(RwLock::new(Vec::new())),
+            false,
+            None,
+        );
+        assert!(sub_tool
+            .execute(
+                &json!({"pattern": "hello", "path": outside.path().join("x.txt").display().to_string()}),
+                "cli",
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_readonly_external_blocks_protected_assets() {
+        let dir = tempdir().unwrap();
+        let config_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(config_dir.join(".env"), "SECRET=1").unwrap();
+        let home = config_dir.join("workspace");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("SOUL.md"), "soul").unwrap();
+        let guard = Arc::new(GuardCtx {
+            store: None,
+            home: home.clone(),
+            root: config_dir.join("snapshots"),
+            config_dir: config_dir.clone(),
+            grants: None,
+        });
+        let tool = FileRead::new(
+            Arc::new(RwLock::new(home.clone())),
+            Arc::new(RwLock::new(Vec::new())),
+            true,
+            None,
+        )
+        .with_guard(Some(guard));
+        let err = tool
+            .execute(
+                &json!({"path": config_dir.join(".env").to_str().unwrap()}),
+                "cli",
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[infra-guard]"), "{err}");
+        // 移出 home 后读人格文件也被守卫拒绝
+        let moved = tempdir().unwrap();
+        let tool_moved = FileRead::new(
+            Arc::new(RwLock::new(moved.path().to_path_buf())),
+            Arc::new(RwLock::new(Vec::new())),
+            true,
+            None,
+        )
+        .with_guard(Some(Arc::new(GuardCtx {
+            store: None,
+            home: home.clone(),
+            root: config_dir.join("snapshots"),
+            config_dir: config_dir.clone(),
+            grants: None,
+        })));
+        let err = tool_moved
+            .execute(
+                &json!({"path": home.join("SOUL.md").to_str().unwrap()}),
+                "cli",
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[persona-guard]"), "{err}");
     }
 
     #[tokio::test]

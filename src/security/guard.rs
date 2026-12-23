@@ -66,6 +66,57 @@ impl GuardCtx {
         None
     }
 
+    /// 只读外部访问的资产守卫：受保护文件/目录不允许被读（防止只读降级
+    /// 绕过 A0/A1/A2 的读入侧收缩）。
+    pub fn deny_read(&self, resolved: &Path, display: &str) -> Option<String> {
+        // 文件系统根（递归读会遍历一切）
+        if resolved.parent().is_none() {
+            return Some(format!(
+                "[infra-guard] {display} is not readable to the agent (filesystem root)"
+            ));
+        }
+        if self.blocks_snapshot_write(resolved) {
+            return Some(format!(
+                "[snapshot-guard] snapshots dir is not readable to the agent: {display}"
+            ));
+        }
+        if self.blocks_infra_write(resolved) {
+            return Some(format!(
+                "[infra-guard] {display} is not readable to the agent (infrastructure file)"
+            ));
+        }
+        if self.persona_write_target(resolved).is_some() {
+            return Some(format!(
+                "[persona-guard] {display} is not readable to the agent (persona file)"
+            ));
+        }
+        // 受保护目录本身（递归 grep/list 会暴露内部受保护文件）；子目录（如 career/）仍可读
+        let protected_dirs = [
+            self.config_dir.as_path(),
+            self.home.as_path(),
+            self.root.as_path(),
+            &self.home.join("uploads"),
+            &self.home.join("instances"),
+        ];
+        if protected_dirs.contains(&resolved) {
+            return Some(format!(
+                "[infra-guard] {display} is not readable to the agent (protected directory)"
+            ));
+        }
+        // glob 直接展开受保护目录（如 `~/.llaia/*`）同样拦截
+        let has_glob = display.contains('*') || display.contains('?') || display.contains('[');
+        if has_glob {
+            if let Some(parent) = resolved.parent() {
+                if protected_dirs.contains(&parent) {
+                    return Some(format!(
+                        "[infra-guard] {display} is not readable to the agent (protected directory glob)"
+                    ));
+                }
+            }
+        }
+        None
+    }
+
     /// A0 写前留底：目标是家目录人格文件时快照旧内容。失败仅 log warn
     /// 不阻断主操作（快照与目标同盘，快照失败时写入大概率也失败）。
     pub async fn snapshot_target(&self, resolved: &Path, reason: &str) {

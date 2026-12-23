@@ -16,6 +16,7 @@ pub mod egress;
 pub mod grants;
 pub mod guard;
 pub mod policy;
+pub mod readonly;
 
 pub use egress::{ssrf_check, url_host, WebFetchGate};
 pub use grants::{describe_grants, Grant, GrantPersistence, GrantStore};

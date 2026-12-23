@@ -200,6 +200,8 @@ requires_assistant_after_tool = false          # 覆盖预设里的 true
 
 > **作用域持久授权（`src/security/grants.rs`）**：审批可选 `once`（仅本次）/`session`（内存，reload 失效）/`always`（落盘 `<config_dir>/grants.json`），按作用域记忆——`Directory`（`file` = file_write/file_edit 共用；`terminal` = 命令内越界路径）、`Command`（terminal 命令前缀，覆盖 T3 内联形态）、`Host`（web_fetch 域名，启动时合并旧 `web_domains.json` 迁移）、`Tool`（MCP 等不透明工具全名）。`PolicyContext::approval_grants` 从 Ask 裁决推导授权，`/ok <id> [once|session|always]` 或 WebUI 卡片三档按钮落库；策略层 `within_scope` 与执行层（file/terminal/web_fetch 经 `GuardCtx.grants`）共用同一 `GrantStore`。硬边界、read-only 档与 Delete Guard 界外删除不生成/不吃授权。
 
+> **只读降级为审计（`src/security/readonly.rs`）**：越出 workspace 的**纯只读**访问不再逐次审批，改为审计放行（成功审计条目附 `reason=read_only_external`）。两层：① `terminal` 白名单命令分类（`ls/cat/head/tail/grep/find`（禁 `-delete/-exec/-fprint*`）、`sort`（禁 `-o`）、`git` 只读子命令、`ffprobe` 等；写重定向除 `/dev/null`/`NUL`/fd 复制外一律判写；解释器/`$()`/反引号/管道喂 shell/未知程序判写；多段命令逐段判只读）——只读命令的越界路径由执行层放行；② `file_read/file_list/file_grep`（`ToolKind::FileRead`）主 agent 越界读取降级为审计（子 agent 仍严格隔离）。硬边界不变且优先：危险前缀黑名单、A0 人格文件 / A1 基础设施（`config.toml/.env/mcp.toml/trusted_dirs.json/grants.json/web_domains.json`）/ A2 sessions.db / 快照库 / 受保护目录根与文件系统根对只读访问同样拒（`GuardCtx::deny_read`）；`read-only` 档保持全部 Ask。`~` 展开与 `$VAR`/`%VAR%` 变量展开在 `path_guard` 中按 shell 口径保守处理（`~` 真实展开、变量展开不可静态判定→走审批）。
+
 终端命令安全：由 `[tools.terminal]` 控制——（顶层安全模型——资产分级、防线分层与闸门准入判据——见 [ADR-0033](docs/adr/0033-security-model.md)；下述字符串层机制定位为 L5 审计线索与提示信号，非安全边界）
 
 - `confirm`（`none` / `whitelist` 默认 / `always`）：是否需要交互式确认

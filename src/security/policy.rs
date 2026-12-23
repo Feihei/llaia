@@ -20,6 +20,7 @@ use crate::path_guard;
 use crate::security::egress::{url_host, WebFetchGate};
 use crate::security::grants::{self, Grant, GrantStore};
 use crate::security::guard::GuardCtx;
+use crate::security::readonly;
 use crate::tools::{Tool, ToolKind};
 use serde_json::Value;
 use std::fmt;
@@ -75,15 +76,25 @@ pub enum Reason {
     DangerousPath(String),
     InfraGuard(String),
     SnapshotGuard(String),
+    /// 只读外部访问命中受保护资产（守卫返回完整文案）
+    ReadGuard(String),
     PersonaHomeReadOnly,
     SubagentWorkspace(String),
-    EgressNotAllowed { host: String },
-    EgressFirstVisit { host: String },
-    NonInteractive { cause: Box<Reason> },
+    EgressNotAllowed {
+        host: String,
+    },
+    EgressFirstVisit {
+        host: String,
+    },
+    NonInteractive {
+        cause: Box<Reason>,
+    },
     InlineInterpreter,
     DestructiveOutsideScope,
     ReadOnlyMode,
     OutsideScope,
+    /// 越界但命令为纯只读（降级为审计放行）
+    ReadOnlyExternal,
     InWorkspace,
     TrashRecoverable,
     ReadOnlyTool,
@@ -98,6 +109,7 @@ impl Reason {
             Self::DangerousPath(_) => "dangerous_path",
             Self::InfraGuard(_) => "infra_guard",
             Self::SnapshotGuard(_) => "snapshot_guard",
+            Self::ReadGuard(_) => "read_guard",
             Self::PersonaHomeReadOnly => "persona_guard",
             Self::SubagentWorkspace(_) => "subagent_guard",
             Self::EgressNotAllowed { .. } => "egress_not_allowed",
@@ -107,6 +119,7 @@ impl Reason {
             Self::DestructiveOutsideScope => "delete_outside_scope",
             Self::ReadOnlyMode => "read_only_mode",
             Self::OutsideScope => "outside_scope",
+            Self::ReadOnlyExternal => "read_only_external",
             Self::InWorkspace => "in_workspace",
             Self::TrashRecoverable => "trash_recoverable",
             Self::ReadOnlyTool => "read_only_tool",
@@ -166,6 +179,7 @@ impl Decision {
             Reason::SnapshotGuard(target) => format!(
                 "[snapshot-guard] snapshots dir is read-only to the agent: {target}"
             ),
+            Reason::ReadGuard(msg) => msg.clone(),
             Reason::PersonaHomeReadOnly => "[error: home workspace is read-only for task instances] personality files (SOUL/USER/MEMORY) are owned by the main instance; write inside the instance's bound directory instead.".to_string(),
             Reason::SubagentWorkspace(path) => format!(
                 "[error: main agent cannot write to sub-agent workspace: {path}]"
@@ -222,6 +236,25 @@ impl PolicyContext {
     pub fn within_scope(&self, tool_name: &str, kind: ToolKind, args: &Value) -> bool {
         match kind {
             ToolKind::ReadOnly | ToolKind::Internal | ToolKind::Egress => true,
+            ToolKind::FileRead => {
+                let p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+                if p.is_empty() {
+                    return true;
+                }
+                if path_guard::validate_path_in_scope(
+                    &self.workspace,
+                    &self.trusted,
+                    p,
+                    self.skills_dir.as_deref(),
+                )
+                .is_ok()
+                {
+                    return true;
+                }
+                self.grants()
+                    .and_then(|g| g.resolve_file_path("file", &self.workspace, p))
+                    .is_some()
+            }
             ToolKind::Opaque => self
                 .grants()
                 .map(|g| g.permits_tool(tool_name))
@@ -315,8 +348,25 @@ impl PolicyContext {
     }
 
     /// 硬边界：返回 Some(Reason) 即直接 Deny（yolo / 审批均不可绕过）。
-    fn hard_boundary(&self, kind: ToolKind, args: &Value) -> Option<Reason> {
+    fn hard_boundary(&self, kind: ToolKind, args: &Value, within: bool) -> Option<Reason> {
         match kind {
+            ToolKind::FileRead if !within => {
+                let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                if path.is_empty() {
+                    return None;
+                }
+                if path_guard::hits_blacklist(&path_guard::convert_msys_path(path)) {
+                    return Some(Reason::DangerousPath(path.to_string()));
+                }
+                if let Some(guard) = &self.guard {
+                    if let Ok(resolved) = path_guard::resolve_approved_path(&self.workspace, path) {
+                        if let Some(msg) = guard.deny_read(&resolved, path) {
+                            return Some(Reason::ReadGuard(msg));
+                        }
+                    }
+                }
+                None
+            }
             ToolKind::FileWrite => {
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 if path.is_empty() {
@@ -382,8 +432,19 @@ impl PolicyContext {
         let within = self.within_scope(tool.name(), kind, args);
 
         // 1) 硬边界：Deny 永远最先，不吃 yolo/delegate 豁免。
-        if let Some(reason) = self.hard_boundary(kind, args) {
+        if let Some(reason) = self.hard_boundary(kind, args, within) {
             return Decision::deny(reason, within);
+        }
+
+        // 1.5) 只读文件工具：作用域内正常放行；主 agent 越界降级为审计放行
+        // （子 agent 保持隔离，越界由执行层拒绝）。
+        if kind == ToolKind::FileRead {
+            let reason = if !within && self.is_main {
+                Reason::ReadOnlyExternal
+            } else {
+                Reason::ReadOnlyTool
+            };
+            return Decision::allow(reason, within);
         }
 
         // 2) 出站闸门（L4）：before 通道/档位旁路。
@@ -417,6 +478,15 @@ impl PolicyContext {
         // 4) 只读工具（requires_confirm=false / kind=ReadOnly）。
         if kind == ToolKind::ReadOnly || !tool.requires_confirm() {
             return Decision::allow(Reason::ReadOnlyTool, within);
+        }
+
+        // 4.5) 越界只读命令：default 档降级为审计放行（写命令仍走审批）。
+        // read-only 档保持严格（所有需确认工具都 Ask）。
+        if kind == ToolKind::Shell && self.mode != PermissionMode::ReadOnly && !within {
+            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            if readonly::is_readonly_command(cmd) {
+                return Decision::allow(Reason::ReadOnlyExternal, within);
+            }
         }
 
         // 5) 档位 + 作用域。
@@ -831,13 +901,13 @@ mod tests {
         let ws = dir.path();
         let outside = dir
             .path()
-            .join("../elsewhere/config.toml")
+            .join("../elsewhere/out.txt")
             .to_string_lossy()
             .replace('\\', "/");
         let d = decision_for_channel(
             "terminal",
             ToolKind::Shell,
-            &format!("cat {outside}"),
+            &format!("touch {outside}"),
             ws,
             "default",
             true,
@@ -1091,7 +1161,7 @@ mod tests {
             name: "terminal",
             kind: ToolKind::Shell,
         };
-        let args = json!({ "command": format!("cat {}", target.display()) });
+        let args = json!({ "command": format!("touch {}", target.display()) });
         let d = ctx.decide(&stub, &args, "cli");
         assert_eq!(d.effect, Effect::Ask);
         let g = ctx.approval_grants(&stub, &args, &d);
@@ -1137,6 +1207,69 @@ mod tests {
         let d = ctx.decide(&stub, &rm, "cli");
         assert_eq!(d.effect, Effect::Ask);
         assert!(ctx.approval_grants(&stub, &rm, &d).is_empty());
+    }
+
+    #[test]
+    fn test_readonly_external_command_downgraded_to_audit() {
+        let ws_dir = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        std::fs::write(out_dir.path().join("a.txt"), b"x").unwrap();
+        let ctx = ws_ctx(ws_dir.path());
+        let stub = ToolStub {
+            name: "terminal",
+            kind: ToolKind::Shell,
+        };
+        for cmd in [
+            format!("ls {}", out_dir.path().display()),
+            format!("cat {}", out_dir.path().join("a.txt").display()),
+            format!("cd {} && ls -la", out_dir.path().display()),
+            format!(
+                "grep x {} 2>/dev/null",
+                out_dir.path().join("a.txt").display()
+            ),
+            format!("find {} -name '*.txt'", out_dir.path().display()),
+        ] {
+            let d = ctx.decide(&stub, &json!({ "command": cmd }), "cli");
+            assert_eq!(d.effect, Effect::Allow, "{cmd}: {d:?}");
+            assert_eq!(d.reason, Reason::ReadOnlyExternal, "{cmd}");
+        }
+        // 非交互频道同样放行只读外部访问（仅写操作 fail-fast）
+        let d = ctx.decide(
+            &stub,
+            &json!({ "command": format!("ls {}", out_dir.path().display()) }),
+            "cron:dream",
+        );
+        assert_eq!(d.effect, Effect::Allow);
+        // 写/删除命令仍走审批
+        for cmd in [
+            format!("touch {}", out_dir.path().join("new.txt").display()),
+            format!("rm {}", out_dir.path().join("a.txt").display()),
+            format!("echo x > {}", out_dir.path().join("a.txt").display()),
+        ] {
+            let d = ctx.decide(&stub, &json!({ "command": cmd }), "cli");
+            assert_eq!(d.effect, Effect::Ask, "{cmd}: {d:?}");
+        }
+        // read-only 档保持严格
+        let mut ro = ws_ctx(ws_dir.path());
+        ro.mode = PermissionMode::ReadOnly;
+        let d = ro.decide(
+            &stub,
+            &json!({ "command": format!("ls {}", out_dir.path().display()) }),
+            "cli",
+        );
+        assert_eq!(d.effect, Effect::Ask);
+
+        // 硬边界优先：读基础设施文件仍 Deny
+        let config_dir = ws_dir.path().join("cfg");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(config_dir.join("config.toml"), "secret").unwrap();
+        let ctx_hard = ctx_with_grants(ws_dir.path(), GrantStore::in_memory());
+        let d = ctx_hard.decide(
+            &stub,
+            &json!({ "command": format!("cat {}", config_dir.join("config.toml").display()) }),
+            "cli",
+        );
+        assert_eq!(d.effect, Effect::Deny, "{d:?}");
     }
 
     #[test]

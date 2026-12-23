@@ -1,7 +1,7 @@
 use crate::agent::approval::{format_approval_prompt, ApprovalContext};
 use crate::agent::TurnEvent;
 use crate::provider::{ChatMessage, ToolCall};
-use crate::security::{is_interactive_channel, Effect};
+use crate::security::{is_interactive_channel, Effect, Reason};
 use crate::tools::todo::TodoStore;
 use crate::tools::Tool;
 use anyhow::Result;
@@ -193,6 +193,9 @@ pub async fn execute_tool_calls(
         }
 
         let decision = policy.decide(tool.as_ref(), &call.arguments, channel);
+        // 越界只读降级为审计放行：成功审计条目附 reason=read_only_external
+        let policy_marker = matches!(&decision.reason, Reason::ReadOnlyExternal)
+            .then(|| "read_only_external".to_string());
         match decision.effect {
             // 直接执行
             Effect::Allow => {}
@@ -294,6 +297,12 @@ pub async fn execute_tool_calls(
             .flatten()
             .and_then(crate::path_guard::network_command_hit)
             .map(|prog| format!("network={prog}"));
+        let audit_reason = match (policy_marker, network_marker) {
+            (Some(p), Some(n)) => Some(format!("{p} {n}")),
+            (Some(p), None) => Some(p),
+            (None, Some(n)) => Some(n),
+            (None, None) => None,
+        };
         let outcome = match tool
             .execute_with_events(&call.arguments, channel, event_tx)
             .await
@@ -309,7 +318,7 @@ pub async fn execute_tool_calls(
                             &call.name,
                             &call.arguments.to_string(),
                             "error",
-                            Some(&network_marker.clone().unwrap_or_else(|| e.to_string())),
+                            Some(&audit_reason.clone().unwrap_or_else(|| e.to_string())),
                         )
                         .await;
                 }
@@ -327,7 +336,7 @@ pub async fn execute_tool_calls(
                     &call.name,
                     &call.arguments.to_string(),
                     "ok",
-                    network_marker.as_deref(),
+                    audit_reason.as_deref(),
                 )
                 .await;
         }

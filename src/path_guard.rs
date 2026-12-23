@@ -21,7 +21,14 @@ pub const HARD_BOUNDARY_NOTICE: &str =
 ///
 /// `cron.toml` 刻意不在列：agent 经 `cron_task` 工具有特许管理通路，文件层硬拒
 /// 只会把同一动作挪进更绕的形态。`.env` 是 ADR §1 资产表 A1 成员，补入。
-const INFRA_CONFIG_FILE_NAMES: &[&str] = &["config.toml", ".env", "mcp.toml", "trusted_dirs.json"];
+const INFRA_CONFIG_FILE_NAMES: &[&str] = &[
+    "config.toml",
+    ".env",
+    "mcp.toml",
+    "trusted_dirs.json",
+    "grants.json",
+    "web_domains.json",
+];
 
 /// 判定解析后的绝对路径是否基础设施只读目标：config_dir 根下的 A1 文件，或
 /// agent 家目录下的 `sessions.db`（含 `-wal`/`-shm` 侧车）。纯函数，工具层
@@ -178,6 +185,46 @@ pub(crate) fn strip_verbatim_prefix(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
+/// `~` / `~/x` 展开为当前用户家目录（shell 会展开，路径校验必须同口径，
+/// 否则 `cat ~/.llaia/.env` 会被误判为 workspace 内的相对路径）。
+fn expand_tilde(path: &str) -> String {
+    if path == "~" || path.starts_with("~/") || path.starts_with("~\\") {
+        if let Some(home) = dirs::home_dir() {
+            let rest = path[1..].trim_start_matches(['/', '\\']);
+            return home.join(rest).to_string_lossy().into_owned();
+        }
+    }
+    path.to_string()
+}
+
+/// 路径里含 shell 变量展开（`$VAR` / `${VAR}` / `%VAR%`）时无法静态判定真实目标，
+/// 保守判为不可解析（交给审批而不是当作用域内相对路径）。
+fn has_shell_expansion(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'$' {
+            if let Some(&n) = bytes.get(i + 1) {
+                if n.is_ascii_alphabetic() || n == b'{' || n == b'_' {
+                    return true;
+                }
+            }
+        }
+        if b == b'%' {
+            if let Some(rest) = path.get(i + 1..) {
+                if let Some(end) = rest.find('%') {
+                    let name = &rest[..end];
+                    if !name.is_empty()
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Git Bash / MSYS 风格绝对路径换算：`/c/Users/x` -> `C:\Users\x`（仅 Windows）。
 ///
 /// terminal 在 Windows 上经 Git Bash 执行，agent 产出 MSYS 风格路径；PathBuf 无法
@@ -217,8 +264,15 @@ pub fn validate_path(
     path: &str,
     extra_readable: Option<&Path>,
 ) -> Result<PathBuf> {
-    let path_owned = convert_msys_path(path);
+    let path_owned = expand_tilde(&convert_msys_path(path));
     let path: &str = &path_owned;
+    if has_shell_expansion(path) {
+        anyhow::bail!(
+            "path {:?} contains shell variable expansion; use a literal path. {}",
+            path,
+            HARD_BOUNDARY_NOTICE
+        );
+    }
 
     // 第三层：黑名单兜底（先查字符串前缀；在 MSYS 换算之后查，/c/Windows 同样命中）
     if hits_blacklist(path) {
@@ -278,8 +332,15 @@ pub fn validate_path(
 /// 但 `C:\Windows` 等 catastrophic 前缀不因人审放行。
 /// 返回解析后的实际路径（相对路径以 workspace 为基准），供读写直接使用。
 pub fn resolve_approved_path(workspace: &Path, path: &str) -> Result<PathBuf> {
-    let path_owned = convert_msys_path(path);
+    let path_owned = expand_tilde(&convert_msys_path(path));
     let path: &str = &path_owned;
+    if has_shell_expansion(path) {
+        anyhow::bail!(
+            "path {:?} contains shell variable expansion; use a literal path. {}",
+            path,
+            HARD_BOUNDARY_NOTICE
+        );
+    }
     if hits_blacklist(path) {
         anyhow::bail!(
             "path {:?} matches dangerous blacklist prefix. {}",
@@ -471,6 +532,50 @@ fn bare_arg_semantics(prog: &str) -> Option<BareArgSemantics> {
     }
 }
 
+/// 重定向 token 解析结果
+enum RedirToken<'a> {
+    /// 非文件重定向（heredoc / fd 复制），不提取路径
+    Ignore,
+    /// 目标在下一个 token（`>` / `2>` / `<`）
+    ExpectNext,
+    /// 目标与本 token 相连（`>out` / `2>out` / `</in`）
+    Target(&'a str),
+}
+
+fn is_null_device(token: &str) -> bool {
+    let t = token
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_ascii_lowercase();
+    matches!(t.as_str(), "/dev/null" | "nul" | "\\\\.\\nul" | "$null")
+}
+
+fn parse_redir_token(token: &str) -> Option<RedirToken<'_>> {
+    // heredoc / herestring 不是文件目标
+    if token.starts_with("<<") {
+        return Some(RedirToken::Ignore);
+    }
+    if let Some(pos) = token.find('>') {
+        let mut rest = &token[pos + 1..];
+        if let Some(r) = rest.strip_prefix('>') {
+            rest = r;
+        }
+        if rest.starts_with('&') {
+            return Some(RedirToken::Ignore);
+        }
+        if rest.is_empty() {
+            return Some(RedirToken::ExpectNext);
+        }
+        return Some(RedirToken::Target(rest));
+    }
+    if let Some(rest) = token.strip_prefix('<') {
+        if rest.is_empty() {
+            return Some(RedirToken::ExpectNext);
+        }
+        return Some(RedirToken::Target(rest));
+    }
+    None
+}
+
 /// 从命令行字符串提取所有路径 token（S1 重写：引号感知 + flag 语义）
 ///
 /// 相比旧的 `split_whitespace` 暴力抠 token：
@@ -481,6 +586,8 @@ fn bare_arg_semantics(prog: &str) -> Option<BareArgSemantics> {
 /// - 位置语义：grep/sed/awk/printf 首裸参、echo 全部裸参不按路径判定
 /// - URL 与 `VAR=value` 赋值：`https://...`、`VAR=http://...` 不是文件路径；
 ///   但 `VAR=/real/path` 的值仍会被提取校验
+/// - 重定向目标：`>`/`>>`/`<` 的目标（含 `2>file` 粘连形态）始终纳入校验，
+///   null 设备与 heredoc 除外
 pub fn extract_path_tokens(command: &str) -> Vec<String> {
     let mut out = Vec::new();
     for seg in split_command_segments(command) {
@@ -489,8 +596,29 @@ pub fn extract_path_tokens(command: &str) -> Vec<String> {
         let mut bare_rule: Option<BareArgSemantics> = None;
         let mut skip_next = false;
         let mut bare_seen = 0usize;
+        let mut expect_redirect_target = false;
         for tok in &tokens {
             let t = tok.text.as_str();
+            // 重定向目标：必须参与路径校验（否则 `echo x > /outside` 会逃过范围检查）
+            if expect_redirect_target {
+                expect_redirect_target = false;
+                if !is_null_device(t) && looks_like_path(t) {
+                    out.push(t.to_string());
+                }
+                continue;
+            }
+            if let Some(redir) = parse_redir_token(t) {
+                match redir {
+                    RedirToken::Ignore => {}
+                    RedirToken::ExpectNext => expect_redirect_target = true,
+                    RedirToken::Target(target) => {
+                        if !is_null_device(target) && looks_like_path(target) {
+                            out.push(target.to_string());
+                        }
+                    }
+                }
+                continue;
+            }
             // 段首环境变量赋值前缀：值是 URL 则跳过，值形似路径则提取值本身
             if !prog_seen {
                 if is_env_assignment(t) {
@@ -726,7 +854,7 @@ fn normalize_prog(token: &str) -> &str {
 /// 引号感知的顶层段切分：按 `|` `;` `&&` `||` 与顶层换行切段，单/双引号内不切。
 /// 命令含 heredoc（`<<`）时不按换行切段——heredoc 正文是数据，按行独立分析会把
 /// `cat <<EOF` 正文里的示例命令误报成待执行段。
-fn split_command_segments(command: &str) -> Vec<String> {
+pub(crate) fn split_command_segments(command: &str) -> Vec<String> {
     let mut segs = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
@@ -777,7 +905,7 @@ pub(crate) fn command_tokens(command: &str) -> Vec<String> {
 }
 
 /// 段首 `VAR=value` 环境变量赋值前缀（如 `PYTHONPATH=. python -c ...`）
-fn is_env_assignment(token: &str) -> bool {
+pub(crate) fn is_env_assignment(token: &str) -> bool {
     match token.split_once('=') {
         Some((k, _)) => {
             !k.is_empty()
