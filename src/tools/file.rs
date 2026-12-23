@@ -1,5 +1,6 @@
 use crate::path_guard;
-use crate::tools::Tool;
+use crate::security::GuardCtx;
+use crate::tools::{Tool, ToolKind};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -21,14 +22,14 @@ pub struct FileWrite {
     is_main: bool,
     /// 资产守卫上下文（ADR-0033，全 agent 注入）：A0 写前留底（main）+ 快照库 /
     /// 基础设施文件只读守卫。默认 None（测试不受影响）。
-    guard: Option<Arc<crate::snapshot::GuardCtx>>,
+    guard: Option<Arc<GuardCtx>>,
 }
 pub struct FileEdit {
     workspace: Arc<RwLock<PathBuf>>,
     trusted: Arc<RwLock<Vec<PathBuf>>>,
     is_main: bool,
     /// 同 FileWrite.guard
-    guard: Option<Arc<crate::snapshot::GuardCtx>>,
+    guard: Option<Arc<GuardCtx>>,
 }
 
 impl FileRead {
@@ -61,7 +62,7 @@ impl FileWrite {
     }
 
     /// 注入资产守卫上下文（ADR-0033）。
-    pub fn with_guard(mut self, guard: Option<Arc<crate::snapshot::GuardCtx>>) -> Self {
+    pub fn with_guard(mut self, guard: Option<Arc<GuardCtx>>) -> Self {
         self.guard = guard;
         self
     }
@@ -81,7 +82,7 @@ impl FileEdit {
     }
 
     /// 注入资产守卫上下文（ADR-0033）。
-    pub fn with_guard(mut self, guard: Option<Arc<crate::snapshot::GuardCtx>>) -> Self {
+    pub fn with_guard(mut self, guard: Option<Arc<GuardCtx>>) -> Self {
         self.guard = guard;
         self
     }
@@ -258,6 +259,9 @@ impl Tool for FileWrite {
     fn requires_confirm(&self) -> bool {
         true
     }
+    fn kind(&self) -> ToolKind {
+        ToolKind::FileWrite
+    }
     async fn execute(&self, args: &Value, _channel: &str) -> Result<String> {
         self.run(args, false).await
     }
@@ -302,17 +306,8 @@ impl FileWrite {
         // 资产守卫（ADR-0033）：快照库只读（L1）+ 基础设施文件只读（L3/A1+A2），
         // execute 与 execute_approved 同拒
         if let Some(guard) = &self.guard {
-            if guard.blocks_snapshot_write(&resolved) {
-                anyhow::bail!(
-                    "[snapshot-guard] snapshots dir is read-only to the agent: {}",
-                    path
-                );
-            }
-            if guard.blocks_infra_write(&resolved) {
-                anyhow::bail!(
-                    "[infra-guard] {} is read-only to the agent (infrastructure file)",
-                    path
-                );
+            if let Some(msg) = guard.deny_write(&resolved, path) {
+                anyhow::bail!("{msg}");
             }
             guard.snapshot_target(&resolved, "before_file_write").await;
         }
@@ -352,6 +347,9 @@ impl Tool for FileEdit {
     }
     fn requires_confirm(&self) -> bool {
         true
+    }
+    fn kind(&self) -> ToolKind {
+        ToolKind::FileWrite
     }
     async fn execute(&self, args: &Value, _channel: &str) -> Result<String> {
         self.run(args, false).await
@@ -400,17 +398,8 @@ impl FileEdit {
         // 资产守卫（ADR-0033）：快照库只读（L1）+ 基础设施文件只读（L3/A1+A2）
         // + A0 写前留底，execute 与 execute_approved 同拒
         if let Some(guard) = &self.guard {
-            if guard.blocks_snapshot_write(&resolved) {
-                anyhow::bail!(
-                    "[snapshot-guard] snapshots dir is read-only to the agent: {}",
-                    path
-                );
-            }
-            if guard.blocks_infra_write(&resolved) {
-                anyhow::bail!(
-                    "[infra-guard] {} is read-only to the agent (infrastructure file)",
-                    path
-                );
+            if let Some(msg) = guard.deny_write(&resolved, path) {
+                anyhow::bail!("{msg}");
             }
             guard.snapshot_target(&resolved, "before_file_edit").await;
         }

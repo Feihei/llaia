@@ -525,7 +525,7 @@ pub async fn build_single_agent(
                     crate::snapshot::SnapshotStore::spawn_periodic(
                         &store,
                         &session_store,
-                        crate::snapshot::main_home(config_dir),
+                        crate::security::main_home(config_dir),
                     );
                     Some(store)
                 }
@@ -537,16 +537,16 @@ pub async fn build_single_agent(
         } else {
             None
         };
-    let guard_ctx = Arc::new(crate::snapshot::GuardCtx {
+    let guard_ctx = Arc::new(crate::security::GuardCtx {
         store: snapshot_store,
         // 统一锚 main 家目录（子 agent 的 ctx 也守主家 sessions.db 与 A0 文件）
-        home: crate::snapshot::main_home(config_dir),
+        home: crate::security::main_home(config_dir),
         root: config_dir.join("snapshots"),
         config_dir: config_dir.to_path_buf(),
     });
     // web_fetch 出站闸门（ADR-0033 L4）：每 agent 一份实例（允许清单同源配置、
     // 已批准集共享同一个 web_domains.json，并发追加 benign）。
-    let web_fetch_gate = Arc::new(crate::tools::web::WebFetchGate::load(
+    let web_fetch_gate = Arc::new(crate::security::WebFetchGate::load(
         config_dir,
         config.tools.web_fetch.allowed_domains.clone(),
     ));

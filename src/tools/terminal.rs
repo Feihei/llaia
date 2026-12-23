@@ -1,5 +1,6 @@
 use crate::path_guard;
-use crate::tools::Tool;
+use crate::security::GuardCtx;
+use crate::tools::{Tool, ToolKind};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -29,7 +30,7 @@ pub struct Terminal {
     /// 资产守卫上下文（ADR-0033）：Some 时命令路径解析后命中快照库根
     /// （`[snapshot-guard]`）或基础设施文件（`[infra-guard]`）即拒——
     /// execute 与 execute_approved 同拒。
-    guard: Option<Arc<crate::snapshot::GuardCtx>>,
+    guard: Option<Arc<GuardCtx>>,
     /// Windows 上探测到的 Git Bash 路径；None 表示未找到，执行回退到 `cmd /C`。
     #[cfg(windows)]
     bash_path: Option<PathBuf>,
@@ -59,11 +60,7 @@ impl Terminal {
     }
 
     /// 运行时加固（ADR-0033）：env 密钥剔除 + 资产只读守卫（快照库 + 基础设施）。
-    pub fn with_hardening(
-        mut self,
-        scrub_child_env: bool,
-        guard: Option<Arc<crate::snapshot::GuardCtx>>,
-    ) -> Self {
+    pub fn with_hardening(mut self, scrub_child_env: bool, guard: Option<Arc<GuardCtx>>) -> Self {
         self.scrub_child_env = scrub_child_env;
         self.guard = guard;
         self
@@ -225,6 +222,9 @@ impl Tool for Terminal {
     fn requires_confirm(&self) -> bool {
         true
     }
+    fn kind(&self) -> ToolKind {
+        ToolKind::Shell
+    }
     async fn execute(&self, args: &Value, channel: &str) -> Result<String> {
         self.run(args, false, channel).await
     }
@@ -287,17 +287,8 @@ impl Terminal {
         if let Some(guard) = &self.guard {
             for token in path_guard::extract_path_tokens(command) {
                 if let Ok(resolved) = path_guard::resolve_approved_path(&workspace, &token) {
-                    if guard.blocks_snapshot_write(&resolved) {
-                        anyhow::bail!(
-                            "[snapshot-guard] snapshots dir is read-only to the agent: {}",
-                            token
-                        );
-                    }
-                    if guard.blocks_infra_write(&resolved) {
-                        anyhow::bail!(
-                            "[infra-guard] {} is read-only to the agent (infrastructure file)",
-                            token
-                        );
+                    if let Some(msg) = guard.deny_write(&resolved, &token) {
+                        anyhow::bail!("{msg}");
                     }
                 }
             }

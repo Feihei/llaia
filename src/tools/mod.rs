@@ -22,11 +22,38 @@ pub mod todo;
 pub mod tts;
 pub mod web;
 
+/// 工具的资源形态声明（策略层据此判定作用域与限制，不再按工具名硬编码）：
+/// - `ReadOnly`：无副作用（requires_confirm=false 的工具默认归此类）；
+/// - `Internal`：副作用默认落在 assistant 作用域内的普通工具（记忆/技能/媒体等）；
+/// - `FileWrite`：按 `path` 参数做工作区作用域与资产守卫校验（file_write/file_edit）；
+/// - `Shell`：任意命令执行，走路径提取 / T3 / Delete Guard；
+/// - `Egress`：出站网络访问（web_fetch，走域名闸门与 SSRF）；
+/// - `Opaque`：不透明副作用（MCP 等第三方工具），一律视为作用域外。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolKind {
+    ReadOnly,
+    Internal,
+    FileWrite,
+    Shell,
+    Egress,
+    Opaque,
+}
+
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
     fn parameters_schema(&self) -> Value;
+
+    /// 工具的资源形态；默认只读工具 → ReadOnly，需确认工具 → Internal。
+    /// 特殊形态（文件写/终端/web_fetch/MCP）在各自实现里 override。
+    fn kind(&self) -> ToolKind {
+        if self.requires_confirm() {
+            ToolKind::Internal
+        } else {
+            ToolKind::ReadOnly
+        }
+    }
 
     async fn execute(&self, args: &Value, channel: &str) -> Result<String>;
 

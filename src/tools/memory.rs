@@ -80,7 +80,7 @@ pub struct MemoryWrite {
     pub is_main: bool,
     pub lock: Arc<Mutex<()>>,
     /// 资产守卫上下文（ADR-0033，main 快照挂钩用）：覆盖写前留底旧 MEMORY。
-    guard: Option<Arc<crate::snapshot::GuardCtx>>,
+    guard: Option<Arc<crate::security::GuardCtx>>,
     /// `[runtime].timezone` 启动快照：决定条目日期用哪个时区。
     /// Docker 镜像默认 UTC，不带这个值时北京用户的记忆会整体早一天落盘。
     /// 构造期快照即可——改时区属于低频操作，重启生效可接受。
@@ -100,7 +100,7 @@ impl MemoryWrite {
     }
 
     /// 注入资产守卫上下文（ADR-0033）。
-    pub fn with_guard(mut self, guard: Option<Arc<crate::snapshot::GuardCtx>>) -> Self {
+    pub fn with_guard(mut self, guard: Option<Arc<crate::security::GuardCtx>>) -> Self {
         self.guard = guard;
         self
     }

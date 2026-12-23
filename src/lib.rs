@@ -17,6 +17,7 @@ pub mod path_guard;
 pub mod pid;
 pub mod privilege;
 pub mod provider;
+pub mod security;
 pub mod skill;
 pub mod snapshot;
 pub mod time;

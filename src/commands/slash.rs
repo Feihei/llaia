@@ -49,20 +49,24 @@ pub async fn try_handle(
 )),
         "/permission" => {
             if args.is_empty() {
-                let cur = agent.permission_profile.read().await.clone();
+                let cur = *agent.permission_profile.read().await;
                 return Ok(SlashOutcome::Handled(format!(
                     "current permission profile: {}\nusage: /permission <read-only|default|yolo>",
                     cur
                 )));
             }
-            let p = args.to_lowercase();
-            if !matches!(p.as_str(), "read-only" | "default" | "yolo") {
-                return Ok(SlashOutcome::Handled(
+            match crate::security::PermissionMode::parse(args) {
+                Some(mode) => {
+                    agent.set_permission_profile(mode).await;
+                    Ok(SlashOutcome::Handled(format!(
+                        "[permission profile set to {}]",
+                        mode
+                    )))
+                }
+                None => Ok(SlashOutcome::Handled(
                     "invalid profile, use one of: read-only | default | yolo".into(),
-                ));
+                )),
             }
-            agent.set_permission_profile(&p).await;
-            Ok(SlashOutcome::Handled(format!("[permission profile set to {}]", p)))
         }
         "/ok" | "/deny" => {
             let mut id_arg = args.trim().to_string();

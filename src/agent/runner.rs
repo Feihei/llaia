@@ -1,9 +1,7 @@
-use crate::agent::approval::{
-    approval_decision, format_approval_prompt, is_interactive_channel, ApprovalAction,
-    ApprovalContext,
-};
+use crate::agent::approval::{format_approval_prompt, ApprovalContext};
 use crate::agent::TurnEvent;
 use crate::provider::{ChatMessage, ToolCall};
+use crate::security::{is_interactive_channel, Effect};
 use crate::tools::todo::TodoStore;
 use crate::tools::Tool;
 use anyhow::Result;
@@ -73,14 +71,8 @@ pub async fn execute_tool_calls(
     ctx: &ApprovalContext,
     event_tx: Option<&mpsc::Sender<TurnEvent>>,
 ) -> Result<(Vec<ChatMessage>, bool)> {
-    let (profile, workspace, trusted, gate, agent_alias, audit) = (
-        &ctx.profile,
-        &ctx.workspace,
-        &ctx.trusted,
-        &ctx.gate,
-        &ctx.agent_alias,
-        &ctx.audit,
-    );
+    let policy = &ctx.policy;
+    let (gate, agent_alias, audit) = (&ctx.gate, &ctx.agent_alias, &ctx.audit);
     let mut results = Vec::new();
     let mut deferred = false;
     for call in calls {
@@ -182,7 +174,7 @@ pub async fn execute_tool_calls(
         if call.name == "memory_write" {
             if let Some(mem_path) = &ctx.instance_memory_path {
                 // A0 写前留底（ADR-0033 L1）：实例 MEMORY 覆盖写前快照旧内容
-                if let Some(guard) = &ctx.guard {
+                if let Some(guard) = &policy.guard {
                     guard.snapshot_target(mem_path, "before_memory_write").await;
                 }
                 let out = match crate::tools::memory::write_memory_entry(
@@ -200,49 +192,13 @@ pub async fn execute_tool_calls(
             }
         }
 
-        // 人格主权守卫（ADR-0032 T6）：任务实例禁写家目录 workspace——
-        // SOUL/USER/主 MEMORY 的人格主权归 main 实例。读不受限（SOUL/USER
-        // 本就进系统提示词）；实例自己的目录（memory 工具路由）与 bound_path
-        // 作用域不受影响。main（forbidden_home = None）守卫关闭。
-        if matches!(call.name.as_str(), "file_write" | "file_edit") {
-            if let Some(home) = &ctx.forbidden_home {
-                let target = call
-                    .arguments
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if !target.is_empty()
-                    && crate::path_guard::validate_path_in_scope(home, &[], target, None).is_ok()
-                {
-                    tracing::warn!(agent = %agent_alias, target, "task instance blocked from writing home workspace");
-                    results.push(ChatMessage::tool(
-                        "[error: home workspace is read-only for task instances] personality files (SOUL/USER/MEMORY) are owned by the main instance; write inside the instance's bound directory instead."
-                            .to_string(),
-                        &call.id,
-                    ));
-                    continue;
-                }
-            }
-        }
-
-        match approval_decision(
-            tool.as_ref(),
-            &call.arguments,
-            workspace,
-            trusted,
-            profile,
-            channel,
-            ctx.terminal_inline_gate,
-            ctx.terminal_delete_guard,
-            ctx.cron_allow_inline,
-            ctx.web_fetch_gate.as_deref(),
-            ctx.skills_dir.as_deref(),
-        ) {
+        let decision = policy.decide(tool.as_ref(), &call.arguments, channel);
+        match decision.effect {
             // 直接执行
-            ApprovalAction::Approved => {}
-            // 非交互频道无法等待用户：自动拒绝
-            ApprovalAction::Denied { reason } => {
-                tracing::warn!(tool = %call.name, channel, "auto-denied (non-interactive channel)");
+            Effect::Allow => {}
+            // 非交互频道 / 硬边界：拒绝并回传策略文案
+            Effect::Deny => {
+                tracing::warn!(tool = %call.name, channel, reason = decision.reason.audit_code(), "policy denied");
                 if let Some(a) = &audit {
                     let _ = a
                         .write(
@@ -251,15 +207,19 @@ pub async fn execute_tool_calls(
                             &call.name,
                             &call.arguments.to_string(),
                             "blocked",
-                            Some("non_interactive"),
+                            Some(decision.reason.audit_code()),
                         )
                         .await;
                 }
-                results.push(ChatMessage::tool(reason, &call.id));
+                results.push(ChatMessage::tool(
+                    decision.deny_message(&call.name, channel),
+                    &call.id,
+                ));
                 continue;
             }
             // 需要审批：注册 pending + 提示用户 + 占位结果，本轮推迟
-            ApprovalAction::NeedsApproval { within_workspace } => {
+            Effect::Ask => {
+                let within_workspace = decision.within_workspace;
                 deferred = true;
                 let id = gate
                     .register(
@@ -274,7 +234,7 @@ pub async fn execute_tool_calls(
                 let prompt = format_approval_prompt(
                     &call.name,
                     &call.arguments,
-                    workspace,
+                    &policy.workspace,
                     within_workspace,
                 );
                 tracing::info!(tool = %call.name, id = %id, "pending approval registered");
@@ -377,10 +337,35 @@ pub async fn execute_tool_calls(
 mod tests {
     use super::*;
     use crate::agent::approval::{ApprovalContext, ApprovalGate};
+    use crate::security::{PermissionMode, PolicyContext};
     use async_trait::async_trait;
     use serde_json::{json, Value};
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    fn test_ctx(profile: &str) -> ApprovalContext {
+        ApprovalContext {
+            policy: PolicyContext {
+                mode: PermissionMode::parse(profile).unwrap_or_default(),
+                workspace: PathBuf::from("/tmp"),
+                trusted: Vec::new(),
+                skills_dir: None,
+                inline_gate: false,
+                delete_guard: false,
+                cron_allow_inline: false,
+                web_fetch_gate: None,
+                guard: None,
+                forbidden_home: None,
+                is_main: false,
+            },
+            gate: ApprovalGate::new(),
+            agent_alias: "main".into(),
+            audit: None,
+            ask_user_timeout_secs: 0,
+            instance_memory_path: None,
+            timezone: None,
+        }
+    }
 
     struct EchoTool;
     #[async_trait]
@@ -408,32 +393,9 @@ mod tests {
             name: "echo".into(),
             arguments: json!({"x": 1}),
         }];
-        let (msgs, deferred) = execute_tool_calls(
-            &reg,
-            &calls,
-            "cli",
-            &ApprovalContext {
-                profile: "default".into(),
-                workspace: PathBuf::from("/tmp"),
-                trusted: Vec::new(),
-                gate: ApprovalGate::new(),
-                agent_alias: "main".into(),
-                audit: None,
-                ask_user_timeout_secs: 0,
-                terminal_inline_gate: false,
-                terminal_delete_guard: false,
-                cron_allow_inline: false,
-                skills_dir: None,
-                instance_memory_path: None,
-                forbidden_home: None,
-                guard: None,
-                web_fetch_gate: None,
-                timezone: None,
-            },
-            None,
-        )
-        .await
-        .unwrap();
+        let (msgs, deferred) = execute_tool_calls(&reg, &calls, "cli", &test_ctx("default"), None)
+            .await
+            .unwrap();
         assert!(!deferred);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].role, crate::provider::Role::Tool);
@@ -449,32 +411,9 @@ mod tests {
             arguments: json!({}),
         }];
         // unknown tool 不再返回 Err，而是返回一条错误消息
-        let (msgs, _) = execute_tool_calls(
-            &reg,
-            &calls,
-            "cli",
-            &ApprovalContext {
-                profile: "default".into(),
-                workspace: PathBuf::from("/tmp"),
-                trusted: Vec::new(),
-                gate: ApprovalGate::new(),
-                agent_alias: "main".into(),
-                audit: None,
-                ask_user_timeout_secs: 0,
-                terminal_inline_gate: false,
-                terminal_delete_guard: false,
-                cron_allow_inline: false,
-                skills_dir: None,
-                instance_memory_path: None,
-                forbidden_home: None,
-                guard: None,
-                web_fetch_gate: None,
-                timezone: None,
-            },
-            None,
-        )
-        .await
-        .unwrap();
+        let (msgs, _) = execute_tool_calls(&reg, &calls, "cli", &test_ctx("default"), None)
+            .await
+            .unwrap();
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].content.as_text().contains("unknown tool"));
     }
@@ -512,93 +451,24 @@ mod tests {
         }];
 
         // qq + read-only：需要审批 → deferred，结果含等待确认提示
-        let (msgs, deferred) = execute_tool_calls(
-            &reg,
-            &calls,
-            "qq",
-            &ApprovalContext {
-                profile: "read-only".into(),
-                workspace: PathBuf::from("/tmp"),
-                trusted: Vec::new(),
-                gate: ApprovalGate::new(),
-                agent_alias: "main".into(),
-                audit: None,
-                ask_user_timeout_secs: 0,
-                terminal_inline_gate: false,
-                terminal_delete_guard: false,
-                cron_allow_inline: false,
-                skills_dir: None,
-                instance_memory_path: None,
-                forbidden_home: None,
-                guard: None,
-                web_fetch_gate: None,
-                timezone: None,
-            },
-            None,
-        )
-        .await
-        .unwrap();
+        let (msgs, deferred) = execute_tool_calls(&reg, &calls, "qq", &test_ctx("read-only"), None)
+            .await
+            .unwrap();
         assert!(deferred);
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].content.as_text().contains("awaiting confirmation"));
 
         // qq + yolo：直接执行
-        let (msgs, deferred) = execute_tool_calls(
-            &reg,
-            &calls,
-            "qq",
-            &ApprovalContext {
-                profile: "yolo".into(),
-                workspace: PathBuf::from("/tmp"),
-                trusted: Vec::new(),
-                gate: ApprovalGate::new(),
-                agent_alias: "main".into(),
-                audit: None,
-                ask_user_timeout_secs: 0,
-                terminal_inline_gate: false,
-                terminal_delete_guard: false,
-                cron_allow_inline: false,
-                skills_dir: None,
-                instance_memory_path: None,
-                forbidden_home: None,
-                guard: None,
-                web_fetch_gate: None,
-                timezone: None,
-            },
-            None,
-        )
-        .await
-        .unwrap();
+        let (msgs, deferred) = execute_tool_calls(&reg, &calls, "qq", &test_ctx("yolo"), None)
+            .await
+            .unwrap();
         assert!(!deferred);
         assert_eq!(msgs[0].content.as_text(), "executed");
 
         // cli + default：DangerousTool 视为 workspace 内（无路径特征）→ 直接执行
-        let (msgs, deferred) = execute_tool_calls(
-            &reg,
-            &calls,
-            "cli",
-            &ApprovalContext {
-                profile: "default".into(),
-                workspace: PathBuf::from("/tmp"),
-                trusted: Vec::new(),
-                gate: ApprovalGate::new(),
-                agent_alias: "main".into(),
-                audit: None,
-                ask_user_timeout_secs: 0,
-                terminal_inline_gate: false,
-                terminal_delete_guard: false,
-                cron_allow_inline: false,
-                skills_dir: None,
-                instance_memory_path: None,
-                forbidden_home: None,
-                guard: None,
-                web_fetch_gate: None,
-                timezone: None,
-            },
-            None,
-        )
-        .await
-        .unwrap();
+        let (msgs, deferred) = execute_tool_calls(&reg, &calls, "cli", &test_ctx("default"), None)
+            .await
+            .unwrap();
         assert!(!deferred);
         assert_eq!(msgs[0].content.as_text(), "executed");
     }
@@ -618,24 +488,9 @@ mod tests {
             true,
         )));
 
-        let ctx = ApprovalContext {
-            profile: "default".into(),
-            workspace: dir.path().to_path_buf(),
-            trusted: vec![],
-            gate: ApprovalGate::new(),
-            agent_alias: "main".into(),
-            audit: None,
-            ask_user_timeout_secs: 0,
-            terminal_inline_gate: false,
-            terminal_delete_guard: false,
-            cron_allow_inline: false,
-            skills_dir: None,
-            instance_memory_path: Some(inst_mem.clone()),
-            forbidden_home: None,
-            guard: None,
-            web_fetch_gate: None,
-            timezone: None,
-        };
+        let mut ctx = test_ctx("default");
+        ctx.policy.workspace = dir.path().to_path_buf();
+        ctx.instance_memory_path = Some(inst_mem.clone());
         let calls = vec![ToolCall {
             id: "c1".into(),
             name: "memory_write".into(),
@@ -673,24 +528,9 @@ mod tests {
             true,
         )));
 
-        let base_ctx = ApprovalContext {
-            profile: "default".into(),
-            workspace: dir.path().to_path_buf(),
-            trusted: vec![],
-            gate: ApprovalGate::new(),
-            agent_alias: "main".into(),
-            audit: None,
-            guard: None,
-            web_fetch_gate: None,
-            ask_user_timeout_secs: 0,
-            terminal_inline_gate: false,
-            terminal_delete_guard: false,
-            cron_allow_inline: false,
-            skills_dir: None,
-            instance_memory_path: None,
-            forbidden_home: Some(home.clone()),
-            timezone: None,
-        };
+        let mut base_ctx = test_ctx("default");
+        base_ctx.policy.workspace = dir.path().to_path_buf();
+        base_ctx.policy.forbidden_home = Some(home.clone());
         let soul = home.join("SOUL.md");
         let calls = vec![ToolCall {
             id: "c1".into(),
@@ -709,10 +549,8 @@ mod tests {
         assert!(!soul.exists(), "SOUL.md 不得被实例写入");
 
         // main（forbidden_home = None）写家目录 → 正常放行
-        let main_ctx = ApprovalContext {
-            forbidden_home: None,
-            ..base_ctx
-        };
+        let mut main_ctx = base_ctx;
+        main_ctx.policy.forbidden_home = None;
         let (msgs, _) = execute_tool_calls(&registry, &calls, "cli", &main_ctx, None)
             .await
             .unwrap();

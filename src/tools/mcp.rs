@@ -3,7 +3,7 @@
 
 use crate::mcp::client::McpRegistry;
 use crate::mcp::protocol::McpToolDef;
-use crate::tools::Tool;
+use crate::tools::{Tool, ToolKind};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -54,6 +54,10 @@ impl Tool for McpTool {
 
     fn requires_confirm(&self) -> bool {
         self.requires_confirm
+    }
+
+    fn kind(&self) -> ToolKind {
+        ToolKind::Opaque
     }
 
     async fn execute(&self, args: &Value, channel: &str) -> Result<String> {

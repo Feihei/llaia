@@ -1525,15 +1525,15 @@ impl Config {
         }
         // permission 档位校验：非法值降级为 default，而不是让每轮都按未知档位处理
         if let Some(p) = &config.runtime.permission {
-            let v = p.trim().to_lowercase();
-            if v.is_empty() || !matches!(v.as_str(), "default" | "read-only" | "yolo") {
-                tracing::warn!(
-                    permission = p.as_str(),
-                    "runtime.permission is not one of default/read-only/yolo, falling back to default"
-                );
-                config.runtime.permission = None;
-            } else {
-                config.runtime.permission = Some(v);
+            match crate::security::PermissionMode::parse(p) {
+                Some(mode) => config.runtime.permission = Some(mode.as_str().to_string()),
+                None => {
+                    tracing::warn!(
+                        permission = p.as_str(),
+                        "runtime.permission is not one of default/read-only/yolo, falling back to default"
+                    );
+                    config.runtime.permission = None;
+                }
             }
         }
         // proxy 模式校验：none/system 之外一律按代理 URL 解析。URL 写错时启动即报错

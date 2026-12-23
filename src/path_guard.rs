@@ -1,3 +1,9 @@
+//! L5 底层启发式分析（安全策略层 `crate::security` 的输入）：路径提取与范围校验、
+//! 危险前缀黑名单、命令黑名单、内联解释器识别、破坏性删除目标解析、网络命令风险标记。
+//!
+//! 这里只提供纯函数与启发式判定，不决定 Allow/Ask/Deny——裁决统一由
+//! [`crate::security::PolicyContext::decide`] 做出；执行层用同源函数做兜底校验。
+
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
@@ -612,8 +618,8 @@ pub fn validate_command_paths(
 ///
 /// 与 `validate_path` 同一套三层校验，但绝对路径可依次尝试 workspace 与各受信目录，
 /// 任一通过即返回。相对路径只按 workspace 解析（cwd 语义，不尝试受信目录——
-/// 否则同一个相对名会在多个目录下产生歧义）。审批层（`tool_within_workspace`）与
-/// 工具执行层共用本函数，保证「审批判定」与「执行校验」永远一致。
+/// 否则同一个相对名会在多个目录下产生歧义）。策略层（`security::policy::PolicyContext::within_scope`）
+/// 与工具执行层共用本函数，保证「审批判定」与「执行校验」永远一致。
 pub fn validate_path_in_scope(
     workspace: &Path,
     trusted: &[PathBuf],

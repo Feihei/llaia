@@ -122,7 +122,7 @@ pub struct Agent {
     /// 审批门控（P4-d）：独立锁，保存待确认的审批请求
     pub approval_gate: Arc<crate::agent::approval::ApprovalGate>,
     /// 权限档位（P4-d）：read-only / default / yolo，运行时可切换
-    pub permission_profile: Arc<RwLock<String>>,
+    pub permission_profile: Arc<RwLock<crate::security::PermissionMode>>,
     /// Agent 家目录（固定，不随 /move 变化）：SOUL/USER/MEMORY/sessions.db/uploads 都在这里。
     /// 与 workspace_root（文件/终端工具的实时作用域，/move 会改变它）区分开，避免记忆/历史串味。
     pub workspace: std::path::PathBuf,
@@ -141,12 +141,12 @@ pub struct Agent {
     pub alias: String,
     /// 审计日志（可选，测试时为 None）
     pub audit: Option<Arc<crate::audit::AuditLog>>,
-    /// 资产守卫上下文（ADR-0033）：ApprovalContext 携带给 runner 的实例 memory
+    /// 资产守卫上下文（ADR-0033）：统一安全策略层携带给 runner 的实例 memory
     /// 路由，/memory-compact 也用它。全 agent Some（守卫不随 snapshot_enabled 关）。
     /// 与 Generation Guard 的 `guard: GuardConfig` 无关。
-    pub asset_guard: Option<Arc<crate::snapshot::GuardCtx>>,
-    /// web_fetch 出站闸门（ADR-0033 L4）：ApprovalContext 携带，审批层判定用。
-    pub web_fetch_gate: Option<Arc<crate::tools::web::WebFetchGate>>,
+    pub asset_guard: Option<Arc<crate::security::GuardCtx>>,
+    /// web_fetch 出站闸门（ADR-0033 L4）：统一安全策略层携带。
+    pub web_fetch_gate: Option<Arc<crate::security::WebFetchGate>>,
     /// 本次 turn 的工具调用历史（供 delegate 提取产出文件清单）
     pub turn_tool_calls: Vec<TurnToolCall>,
     /// 启动时配置快照（供 /provider 等运行时命令枚举/构建 provider；
@@ -321,8 +321,9 @@ impl Agent {
         let permission = config
             .runtime
             .permission
-            .clone()
-            .unwrap_or_else(|| "default".to_string());
+            .as_deref()
+            .and_then(crate::security::PermissionMode::parse)
+            .unwrap_or_default();
         Self {
             provider: Arc::new(RwLock::new(provider)),
             compact_provider: Arc::new(RwLock::new(compact_provider)),
@@ -370,8 +371,8 @@ impl Agent {
     }
 
     /// 运行时切换权限档位（/permission 命令）。不写 config.toml。
-    pub async fn set_permission_profile(&self, profile: &str) {
-        *self.permission_profile.write().await = profile.to_string();
+    pub async fn set_permission_profile(&self, mode: crate::security::PermissionMode) {
+        *self.permission_profile.write().await = mode;
     }
 
     /// 切换工具作用域（/move 命令）：只更新 workspace_root（文件/终端工具实时生效），
@@ -623,8 +624,9 @@ impl Agent {
         let perm = config
             .runtime
             .permission
-            .clone()
-            .unwrap_or_else(|| "default".to_string());
+            .as_deref()
+            .and_then(crate::security::PermissionMode::parse)
+            .unwrap_or_default();
         *self.permission_profile.write().await = perm;
         self.context_threshold = config.runtime.context_threshold;
         self.max_iterations = config.runtime.max_iterations;
@@ -1521,26 +1523,29 @@ impl Agent {
             }
 
             let ctx = crate::agent::approval::ApprovalContext {
-                profile: self.permission_profile.read().await.clone(),
-                workspace: self.workspace_root.read().await.clone(),
-                trusted: self.trusted_dirs.read().await.clone(),
+                policy: crate::security::PolicyContext {
+                    mode: *self.permission_profile.read().await,
+                    workspace: self.workspace_root.read().await.clone(),
+                    trusted: self.trusted_dirs.read().await.clone(),
+                    skills_dir: Some(self.config_dir.join("skills")),
+                    inline_gate: self.config.tools.terminal.interpret_inline != "off",
+                    delete_guard: self.config.tools.terminal.delete_guard != "off",
+                    cron_allow_inline: self.config.runtime.cron_allow_inline_interpreter,
+                    web_fetch_gate: self.web_fetch_gate.clone(),
+                    guard: self.asset_guard.clone(),
+                    forbidden_home: self.instance_name.as_ref().map(|_| self.workspace.clone()),
+                    is_main: self.is_main,
+                },
                 gate: self.approval_gate.clone(),
                 agent_alias: self.alias.clone(),
                 audit: self.audit.clone(),
                 ask_user_timeout_secs: self.config.runtime.ask_user_timeout_secs as u64,
-                terminal_inline_gate: self.config.tools.terminal.interpret_inline != "off",
-                terminal_delete_guard: self.config.tools.terminal.delete_guard != "off",
-                cron_allow_inline: self.config.runtime.cron_allow_inline_interpreter,
-                // ADR-0032 T5/T6：实例路由字段——仅任务实例 Some
+                // ADR-0032 T5：实例路由字段——仅任务实例 Some
                 instance_memory_path: self
                     .instance_name
                     .as_ref()
                     .map(|n| self.workspace.join("instances").join(n).join("MEMORY.md")),
-                forbidden_home: self.instance_name.as_ref().map(|_| self.workspace.clone()),
-                guard: self.asset_guard.clone(),
-                web_fetch_gate: self.web_fetch_gate.clone(),
                 timezone: self.live_config.read().await.runtime.timezone.clone(),
-                skills_dir: Some(self.config_dir.join("skills")),
             };
             let (tool_msgs, deferred) =
                 execute_tool_calls(&self.tools, &calls, channel, &ctx, Some(&event_tx)).await?;
