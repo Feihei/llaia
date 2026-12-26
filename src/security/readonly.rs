@@ -52,7 +52,7 @@ pub fn is_readonly_command(command: &str) -> bool {
         let prog = normalize_prog(&tokens[idx]);
         let args = &tokens[idx + 1..];
         if matches!(prog.as_str(), "cd" | "pushd") {
-            cwd_is_root = cd_target_is_root(args);
+            cwd_is_root = cd_target_is_root(args, cwd_is_root);
             continue;
         }
         if !segment_is_readonly(&prog, args) {
@@ -220,7 +220,14 @@ fn segment_scans_root(prog: &str, args: &[String], cwd_is_root: bool) -> bool {
     let recursive = match prog {
         "find" | "du" | "tree" | "rg" | "ag" => true,
         "grep" | "egrep" | "fgrep" => args.iter().any(|t| is_grep_recursive_flag(t)),
-        "ls" | "ll" | "dir" => args.iter().any(|t| is_ls_recursive_flag(t)),
+        // Windows cmd 兜底路径（无 Git Bash）：cmd 内建 `dir /s`、`where /r` 也是
+        // 整目录递归，与 POSIX 的 ls -R / grep -r 同等对待。
+        "ls" | "ll" => args.iter().any(|t| is_ls_recursive_flag(t)),
+        "dir" => {
+            args.iter().any(|t| is_ls_recursive_flag(t))
+                || args.iter().any(|t| t.eq_ignore_ascii_case("/s"))
+        }
+        "where" => args.iter().any(|t| t.eq_ignore_ascii_case("/r")),
         _ => return false,
     };
     if !recursive {
@@ -268,7 +275,7 @@ fn is_ls_recursive_flag(token: &str) -> bool {
 }
 
 /// `cd` / `pushd` 的目标是否把 cwd 带到“根”一级（根 / 盘符根 / 家目录）。
-fn cd_target_is_root(args: &[String]) -> bool {
+fn cd_target_is_root(args: &[String], cwd_is_root: bool) -> bool {
     let target = args
         .iter()
         .find(|t| !t.starts_with('-') || t.as_str() == "-");
@@ -277,7 +284,18 @@ fn cd_target_is_root(args: &[String]) -> bool {
         None => true,
         // 上一个目录未知，不按根处理
         Some(t) if t == "-" => false,
-        Some(t) => is_root_literal(&normalize_path_token(t)),
+        Some(t) => {
+            let norm = normalize_path_token(t);
+            if is_root_literal(&norm) {
+                return true;
+            }
+            if has_parent_component(t) {
+                // `/e/..` 这类绝对路径可能回到根；相对的 `cd ..` 只在 cwd 已位于根时仍是根
+                return !is_relative_token(t) || cwd_is_root;
+            }
+            // 根上的 `cd .` 仍是根
+            cwd_is_root && norm == "."
+        }
     }
 }
 
@@ -298,8 +316,19 @@ fn path_hits_root(token: &str, cwd_is_root: bool) -> bool {
             return true;
         }
     }
+    // 含 `..` 的路径（`/e/..`、`/e/apps/../../..`、`../../..`）可能回到根，保守按根处理
+    if has_parent_component(t) {
+        return true;
+    }
     // cwd 已在根时，任何相对路径（`.`、`*`、`etc`…）都是根下扫描
     cwd_is_root && is_relative_token(t)
+}
+
+fn has_parent_component(token: &str) -> bool {
+    token
+        .trim_matches(|c| c == '"' || c == '\'')
+        .split(['/', '\\'])
+        .any(|part| part == "..")
 }
 
 fn normalize_path_token(token: &str) -> String {
@@ -525,6 +554,13 @@ mod tests {
             "du -sh /",
             "du -sh /e",
             "tree -L 2 /",
+            // 含 `..` 可绕回根
+            "find /e/.. -name x",
+            "find /e/apps/../../.. -maxdepth 1",
+            "cd /e && cd .. && find .",
+            // Windows cmd 兜底 shell 的递归形态
+            r#"dir /s 'C:\'"#,
+            r#"where /r 'C:\' ffprobe"#,
         ] {
             assert!(!is_readonly_command(cmd), "根递归应回落审批: {cmd}");
         }
@@ -547,6 +583,8 @@ mod tests {
             "cd / && ls -la",
             "cd /e/apps && grep -rn foo .",
             "grep foo /etc/hosts",
+            "cd .. && find . -maxdepth 1",
+            "where ffprobe",
         ] {
             assert!(
                 is_readonly_command(cmd),
