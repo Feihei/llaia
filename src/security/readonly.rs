@@ -12,6 +12,13 @@
 //! - 多段命令（`&&`/`;`/管道）要求每一段都只读。
 //!
 //! 误判代价：只读命令被当作写操作 → 回到原审批路径，不影响安全。
+//!
+//! 根递归收紧（2026-12-26 `find /` 挂死事故）：递归扫描文件系统根 / 盘符根 /
+//! 家目录根（`find /`、`grep -r ... /`、`ls -R /e`、`du /`、`rg /`、`tree /`，
+//! 以及经 `cd /` 后对 `.` / 相对路径的递归）不再判只读，回落审批路径；
+//! 具名子目录（`find /e/apps ...`、`grep -rn foo /outside`）维持免审。
+//! 同一标准也覆盖 `/proc`、`/sys` 等伪文件系统根（MSYS 的 `/proc/registry`
+//! 句柄泄漏正是本机卡死点）。
 
 use crate::path_guard;
 
@@ -30,6 +37,8 @@ pub fn is_readonly_command(command: &str) -> bool {
         return false;
     }
     let mut any = false;
+    // 跟踪 `cd` 后的当前目录是否为根：`cd / && find .` 的 find 也按根递归处理
+    let mut cwd_is_root = false;
     for seg in path_guard::split_command_segments(command) {
         let tokens = path_guard::command_tokens(&seg);
         let mut idx = 0;
@@ -41,7 +50,15 @@ pub fn is_readonly_command(command: &str) -> bool {
         }
         any = true;
         let prog = normalize_prog(&tokens[idx]);
-        if !segment_is_readonly(&prog, &tokens[idx + 1..]) {
+        let args = &tokens[idx + 1..];
+        if matches!(prog.as_str(), "cd" | "pushd") {
+            cwd_is_root = cd_target_is_root(args);
+            continue;
+        }
+        if !segment_is_readonly(&prog, args) {
+            return false;
+        }
+        if segment_scans_root(&prog, args, cwd_is_root) {
             return false;
         }
     }
@@ -189,6 +206,144 @@ fn segment_is_readonly(prog: &str, rest: &[String]) -> bool {
     }
 }
 
+/// 该段是否在做“以根为起点的递归扫描”。
+///
+/// 只读白名单里会递归遍历目录的命令分三类：
+/// - 默认递归：`find` / `du` / `tree` / `rg` / `ag`；
+/// - 带递归开关才递归：`grep -r/-R/--recursive/--dereference-recursive`；
+/// - 仅 `-R`/`--recursive` 才递归：`ls` / `ll` / `dir`。
+///
+/// 起点的作用域判定：命中文件系统根 / 盘符根 / 家目录根 / 伪文件系统根 →
+/// 不算只读（回落审批）；具名子目录照常免审。`cd` 到根后无参或相对路径的
+/// 递归扫描（`cd / && find .`）同样收紧。
+fn segment_scans_root(prog: &str, args: &[String], cwd_is_root: bool) -> bool {
+    let recursive = match prog {
+        "find" | "du" | "tree" | "rg" | "ag" => true,
+        "grep" | "egrep" | "fgrep" => args.iter().any(|t| is_grep_recursive_flag(t)),
+        "ls" | "ll" | "dir" => args.iter().any(|t| is_ls_recursive_flag(t)),
+        _ => return false,
+    };
+    if !recursive {
+        return false;
+    }
+    let mut saw_path = false;
+    for token in args {
+        // 选项跳过；grep 的 pattern 也当位置参数一并检查（最坏只会误判更保守）
+        if token.starts_with('-') {
+            continue;
+        }
+        saw_path = true;
+        if path_hits_root(token, cwd_is_root) {
+            return true;
+        }
+    }
+    // 没有显式路径：作用于 cwd，cwd 在根时即根递归
+    !saw_path && cwd_is_root
+}
+
+fn is_grep_recursive_flag(token: &str) -> bool {
+    if matches!(token, "--recursive" | "--dereference-recursive") {
+        return true;
+    }
+    let Some(rest) = token.strip_prefix('-') else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('-') {
+        return false;
+    }
+    rest.contains('r') || rest.contains('R')
+}
+
+fn is_ls_recursive_flag(token: &str) -> bool {
+    if token == "--recursive" {
+        return true;
+    }
+    let Some(rest) = token.strip_prefix('-') else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('-') {
+        return false;
+    }
+    rest.contains('R')
+}
+
+/// `cd` / `pushd` 的目标是否把 cwd 带到“根”一级（根 / 盘符根 / 家目录）。
+fn cd_target_is_root(args: &[String]) -> bool {
+    let target = args
+        .iter()
+        .find(|t| !t.starts_with('-') || t.as_str() == "-");
+    match target {
+        // 无参 cd → 家目录根
+        None => true,
+        // 上一个目录未知，不按根处理
+        Some(t) if t == "-" => false,
+        Some(t) => is_root_literal(&normalize_path_token(t)),
+    }
+}
+
+/// 位置参数路径是否命中“根”级作用域。
+fn path_hits_root(token: &str, cwd_is_root: bool) -> bool {
+    let t = token.trim_matches(|c| c == '"' || c == '\'');
+    if t.is_empty() {
+        return false;
+    }
+    let raw = t.trim_end_matches(['/', '\\']).to_ascii_lowercase();
+    if is_root_literal(&raw) {
+        return true;
+    }
+    // 根下通配（`/*`、`/e/*`、`C:\*`）等价于扫整根
+    if let Some(base) = t.strip_suffix("/*").or_else(|| t.strip_suffix("\\*")) {
+        let base_raw = base.trim_end_matches(['/', '\\']).to_ascii_lowercase();
+        if is_root_literal(&base_raw) {
+            return true;
+        }
+    }
+    // cwd 已在根时，任何相对路径（`.`、`*`、`etc`…）都是根下扫描
+    cwd_is_root && is_relative_token(t)
+}
+
+fn normalize_path_token(token: &str) -> String {
+    token
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim_end_matches(['/', '\\'])
+        .to_ascii_lowercase()
+}
+
+/// `raw` 为去引号、去尾斜杠、转小写后的路径；判断它是否根级。
+fn is_root_literal(raw: &str) -> bool {
+    // "/" / "///" / "\" 等纯分隔符（去尾斜杠后为空）
+    if raw.is_empty() || raw == "~" {
+        return true;
+    }
+    if let Some(rest) = raw.strip_prefix('/') {
+        // MSYS 单字母盘符：/c、/d、/e…
+        if rest.len() == 1 && rest.as_bytes()[0].is_ascii_alphabetic() {
+            return true;
+        }
+        // Cygwin / WSL 风格盘符挂载：/cygdrive/c、/mnt/c
+        for prefix in ["cygdrive/", "mnt/"] {
+            if let Some(d) = rest.strip_prefix(prefix) {
+                if d.len() == 1 && d.as_bytes()[0].is_ascii_alphabetic() {
+                    return true;
+                }
+            }
+        }
+        // 伪文件系统根（MSYS /proc/registry 句柄泄漏是 find / 卡死点）
+        return matches!(rest, "proc" | "sys" | "dev" | "cygdrive");
+    }
+    // Windows 盘符根：c:（c:\ 去尾斜杠后即 c:）
+    let b = raw.as_bytes();
+    b.len() == 2 && b[1] == b':' && b[0].is_ascii_alphabetic()
+}
+
+fn is_relative_token(t: &str) -> bool {
+    if t.starts_with('/') || t.starts_with('\\') || t.starts_with('~') {
+        return false;
+    }
+    let b = t.as_bytes();
+    !(b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic())
+}
+
 fn short_flag_has_o(rest: &[String]) -> bool {
     rest.iter().any(|t| {
         let t = t.as_str();
@@ -334,5 +489,69 @@ mod tests {
         assert!(is_readonly_command("git config --get user.name"));
         assert!(!is_readonly_command("git branch foo"));
         assert!(!is_readonly_command("git config user.name foo"));
+    }
+
+    /// 根递归收紧：以文件系统根 / 盘符根 / 家目录根 / 伪文件系统根为起点的
+    /// 递归扫描不再免审（回落审批），避免 `find /` 之类把整轮 turn 拖死。
+    #[test]
+    fn test_root_recursive_scans_fall_back_to_approval() {
+        for cmd in [
+            "find / -name 'ffprobe' -type f",
+            "find / -maxdepth 2 -iname '*.exe'",
+            "find /e -maxdepth 2",
+            "find /e/ -name x",
+            "find /cygdrive/e -name x",
+            r#"find 'C:\' -name x"#,
+            "find C:/ -name x",
+            "find ~ -name x",
+            "find ~/ -maxdepth 2",
+            "find /proc -name registry",
+            "find /sys -maxdepth 1",
+            "find /* -maxdepth 1",
+            "find /e/* -maxdepth 2",
+            "cd / && find . -name x",
+            "cd /e && find . -maxdepth 2",
+            "cd && find . -name x",
+            "cd / && grep -rn foo .",
+            "grep -rn foo /",
+            "grep --recursive foo /e",
+            "grep -R foo /",
+            "ls -R /",
+            "ls -lRa /e",
+            "ls --recursive /",
+            "cd / && ls -R",
+            "rg foo /",
+            "rg --files /e",
+            "du -sh /",
+            "du -sh /e",
+            "tree -L 2 /",
+        ] {
+            assert!(!is_readonly_command(cmd), "根递归应回落审批: {cmd}");
+        }
+    }
+
+    /// 收紧的边界：具名子目录里的递归只读照常免审；非递归的根目录列表也免审。
+    #[test]
+    fn test_scoped_recursive_scans_stay_readonly() {
+        for cmd in [
+            "find /e/apps -maxdepth 4 -iname 'ffprobe*'",
+            "find /etc -name hosts",
+            "find /proc/self -maxdepth 1",
+            "grep -rn foo /outside",
+            "rg foo /outside",
+            "ls -R /e/apps",
+            "ls -la /",
+            "du -sh /e/apps",
+            "tree -L 2 /e/apps",
+            "cd /e/apps && find . -name x",
+            "cd / && ls -la",
+            "cd /e/apps && grep -rn foo .",
+            "grep foo /etc/hosts",
+        ] {
+            assert!(
+                is_readonly_command(cmd),
+                "具名子目录/非递归应保持只读: {cmd}"
+            );
+        }
     }
 }

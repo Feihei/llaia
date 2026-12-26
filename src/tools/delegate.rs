@@ -105,6 +105,12 @@ impl Tool for DelegateTool {
         false
     }
 
+    /// delegate 自带子任务超时（到点返回 JSON 超时提示并保留部分输出），
+    /// runner 通用兜底需在此基础上留 30 秒收尾宽限。
+    fn timeout_secs(&self) -> Option<u64> {
+        Some(self.timeout_secs.saturating_add(30))
+    }
+
     async fn execute(&self, args: &Value, channel: &str) -> Result<String> {
         self.execute_with_events(args, channel, None).await
     }

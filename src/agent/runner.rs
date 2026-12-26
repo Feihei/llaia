@@ -303,12 +303,22 @@ pub async fn execute_tool_calls(
             (None, Some(n)) => Some(n),
             (None, None) => None,
         };
-        let outcome = match tool
-            .execute_with_events(&call.arguments, channel, event_tx)
-            .await
+        // 通用工具超时兜底（2026-12-26）：任何工具都不允许无限挂起。
+        // 上限取 max([runtime].tool_timeout_secs, 工具自报超时 + 清理宽限)——
+        // terminal/delegate 自带超时与清理逻辑（杀进程树 / 收部分输出），不能被
+        // 通用兜底抢跑取消；其余工具到点取消 await，把超时结果文本回给模型继续。
+        let tool_timeout_secs = ctx
+            .tool_timeout_secs
+            .max(tool.timeout_secs().unwrap_or(0))
+            .max(1);
+        let outcome = match tokio::time::timeout(
+            std::time::Duration::from_secs(tool_timeout_secs),
+            tool.execute_with_events(&call.arguments, channel, event_tx),
+        )
+        .await
         {
-            Ok(s) => s,
-            Err(e) => {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
                 let err_msg = format!("[error: {}]", e);
                 if let Some(a) = &audit {
                     let _ = a
@@ -323,6 +333,29 @@ pub async fn execute_tool_calls(
                         .await;
                 }
                 err_msg
+            }
+            Err(_) => {
+                tracing::warn!(
+                    tool = %call.name,
+                    timeout_secs = tool_timeout_secs,
+                    "tool execution timed out, aborted"
+                );
+                if let Some(a) = &audit {
+                    let _ = a
+                        .write(
+                            agent_alias,
+                            channel,
+                            &call.name,
+                            &call.arguments.to_string(),
+                            "error",
+                            Some(&format!("timeout after {}s", tool_timeout_secs)),
+                        )
+                        .await;
+                }
+                format!(
+                    "[error: tool '{}' timed out after {}s and was aborted]",
+                    call.name, tool_timeout_secs
+                )
             }
         };
         tracing::info!(tool = %call.name, len = outcome.len(), "tool done");
@@ -375,6 +408,7 @@ mod tests {
             agent_alias: "main".into(),
             audit: None,
             ask_user_timeout_secs: 0,
+            tool_timeout_secs: 3600,
             instance_memory_path: None,
             timezone: None,
         }
@@ -429,6 +463,46 @@ mod tests {
             .unwrap();
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].content.as_text().contains("unknown tool"));
+    }
+
+    /// 通用工具超时兜底：挂死的工具到点被取消，超时文本作为工具结果回给模型。
+    #[tokio::test]
+    async fn test_tool_timeout_aborts_hung_tool() {
+        struct HungTool;
+        #[async_trait]
+        impl Tool for HungTool {
+            fn name(&self) -> &str {
+                "hung"
+            }
+            fn description(&self) -> &str {
+                "never returns"
+            }
+            fn parameters_schema(&self) -> Value {
+                json!({"type":"object"})
+            }
+            async fn execute(&self, _args: &Value, _channel: &str) -> Result<String> {
+                std::future::pending::<()>().await;
+                Ok(String::new())
+            }
+        }
+
+        let reg = ToolRegistry::new();
+        reg.register(Arc::new(HungTool));
+        let calls = vec![ToolCall {
+            id: "1".into(),
+            name: "hung".into(),
+            arguments: json!({}),
+        }];
+        let mut ctx = test_ctx("yolo");
+        ctx.tool_timeout_secs = 1;
+        let started = std::time::Instant::now();
+        let (msgs, _) = execute_tool_calls(&reg, &calls, "cli", &ctx, None)
+            .await
+            .unwrap();
+        assert_eq!(msgs.len(), 1);
+        let text = msgs[0].content.as_text();
+        assert!(text.contains("timed out after 1s"), "got: {text}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     /// 验证 P4-d 权限档位：read-only 对非 CLI 频道需要审批（deferred）；

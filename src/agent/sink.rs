@@ -1,6 +1,11 @@
 use crate::agent::MediaKind;
 use async_trait::async_trait;
 
+/// turn 结束/中断后等待 agent task 自行收尾的宽限秒数：超过即 abort。
+/// agent 可能卡在不响应取消的工具里，无限 `join.await` 会让 `/stop`、
+/// max_turn_duration 自动停止乃至整个频道永久挂起。
+const AGENT_EXIT_GRACE_SECS: u64 = 5;
+
 /// 一次待审批请求的展示信息（channel 据此渲染按钮/卡片；不做展示的 sink 忽略）。
 ///
 /// 与 `PendingApproval` 的区别：这里是**事件时刻的快照**，只带渲染所需字段，
@@ -102,7 +107,7 @@ pub async fn run_turn(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<TurnEvent>(64);
     let agent_clone = agent.clone();
     let channel_clone = channel.clone();
-    let join = tokio::spawn(async move {
+    let mut join = tokio::spawn(async move {
         let mut a = agent_clone.lock().await;
         a.handle_message_streaming(user_msg, &channel_clone, tx)
             .await
@@ -201,9 +206,27 @@ pub async fn run_turn(
         }
     }
 
-    // drop rx 让 agent task 检测 tx closed 优雅退出（保存部分输出）
+    // drop rx 让 agent task 检测 tx closed 优雅退出（保存部分输出）；
+    // 但只给它有限收尾宽限——工具不响应取消时直接 abort，不能让 join 永久挂住。
+    // abort 丢弃工具 future 时，terminal 的进程树守卫会在析构里顺手查杀子进程。
     drop(rx);
-    let task_result = join.await;
+    let task_result = match tokio::time::timeout(
+        std::time::Duration::from_secs(AGENT_EXIT_GRACE_SECS),
+        &mut join,
+    )
+    .await
+    {
+        Ok(res) => Some(res),
+        Err(_) => {
+            tracing::warn!(
+                grace_secs = AGENT_EXIT_GRACE_SECS,
+                "agent task did not exit after rx closed; aborting"
+            );
+            join.abort();
+            let _ = join.await;
+            None
+        }
+    };
 
     if interrupted {
         sink.on_interrupted().await;
@@ -214,6 +237,15 @@ pub async fn run_turn(
     if auto_stopped {
         return Ok(());
     }
+
+    let Some(task_result) = task_result else {
+        sink.on_error(&format!(
+            "agent task did not exit within {}s after stop and was aborted",
+            AGENT_EXIT_GRACE_SECS
+        ))
+        .await;
+        return Ok(());
+    };
 
     if let Err(e) = task_result {
         tracing::error!(error = %e, "agent task panicked");
@@ -330,10 +362,16 @@ mod tests {
     }
 
     async fn make_agent(rounds: Vec<Vec<StreamEvent>>) -> Arc<Mutex<Agent>> {
+        make_agent_with_tools(rounds, Arc::new(crate::agent::runner::ToolRegistry::new())).await
+    }
+
+    async fn make_agent_with_tools(
+        rounds: Vec<Vec<StreamEvent>>,
+        tools: Arc<crate::agent::runner::ToolRegistry>,
+    ) -> Arc<Mutex<Agent>> {
         let store = SessionStore::open_in_memory().unwrap();
         let sid = store.create_session("test", "test").unwrap();
         let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(rounds));
-        let tools = Arc::new(crate::agent::runner::ToolRegistry::new());
         let config = Config::default_for_workspace("/tmp/llaia-test");
         let agent = Agent::new(
             &config,
@@ -420,6 +458,65 @@ mod tests {
         assert!(evs.iter().any(|s| s == "chunk:partial"));
         assert!(evs.iter().any(|s| s == "interrupted"));
         assert!(!evs.iter().any(|s| s == "done"));
+    }
+
+    /// 工具挂死时 /stop 仍须及时返回：join 超时后被 abort，sink 收到 interrupted，
+    /// 不会卡在 `join.await` 上。`start_paused` 让 5 秒宽限瞬间走完。
+    #[tokio::test(start_paused = true)]
+    async fn test_run_turn_stop_aborts_agent_stuck_in_tool() {
+        struct HungTool;
+        #[async_trait]
+        impl crate::tools::Tool for HungTool {
+            fn name(&self) -> &str {
+                "hung"
+            }
+            fn description(&self) -> &str {
+                "never returns"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                json!({"type": "object"})
+            }
+            async fn execute(
+                &self,
+                _args: &serde_json::Value,
+                _channel: &str,
+            ) -> anyhow::Result<String> {
+                std::future::pending::<()>().await;
+                Ok(String::new())
+            }
+        }
+
+        let tools = Arc::new(crate::agent::runner::ToolRegistry::new());
+        tools.register(Arc::new(HungTool));
+        let tc = ToolCall {
+            id: "1".into(),
+            name: "hung".into(),
+            arguments: json!({}),
+        };
+        let agent = make_agent_with_tools(vec![vec![StreamEvent::ToolCall(tc)]], tools).await;
+        let events = Arc::new(StdMutex::new(vec![]));
+        let sink = Box::new(MockSink {
+            events: events.clone(),
+        });
+        let stop = Arc::new(Notify::new());
+        let stop_clone = stop.clone();
+        let handle = tokio::spawn(async move {
+            run_turn(
+                agent,
+                crate::provider::ChatMessage::user("hi"),
+                "cli".into(),
+                sink,
+                stop_clone,
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        stop.notify_one();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(10), handle).await;
+        assert!(res.is_ok(), "run_turn 卡在 join 上未返回");
+        res.unwrap().unwrap().unwrap();
+        let evs = events.lock().unwrap().clone();
+        assert!(evs.iter().any(|s| s == "interrupted"), "got: {evs:?}");
     }
 
     #[tokio::test]

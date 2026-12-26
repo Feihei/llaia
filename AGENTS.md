@@ -202,6 +202,10 @@ requires_assistant_after_tool = false          # 覆盖预设里的 true
 
 > **只读降级为审计（`src/security/readonly.rs`）**：越出 workspace 的**纯只读**访问不再逐次审批，改为审计放行（成功审计条目附 `reason=read_only_external`）。两层：① `terminal` 白名单命令分类（`ls/cat/head/tail/grep/find`（禁 `-delete/-exec/-fprint*`）、`sort`（禁 `-o`）、`git` 只读子命令、`ffprobe` 等；写重定向除 `/dev/null`/`NUL`/fd 复制外一律判写；解释器/`$()`/反引号/管道喂 shell/未知程序判写；多段命令逐段判只读）——只读命令的越界路径由执行层放行；② `file_read/file_list/file_grep`（`ToolKind::FileRead`）主 agent 越界读取降级为审计（子 agent 仍严格隔离）。硬边界不变且优先：危险前缀黑名单、A0 人格文件 / A1 基础设施（`config.toml/.env/mcp.toml/trusted_dirs.json/grants.json/web_domains.json`）/ A2 sessions.db / 快照库 / 受保护目录根与文件系统根对只读访问同样拒（`GuardCtx::deny_read`）；`read-only` 档保持全部 Ask。`~` 展开与 `$VAR`/`%VAR%` 变量展开在 `path_guard` 中按 shell 口径保守处理（`~` 真实展开、变量展开不可静态判定→走审批）。
 
+> **根递归收紧（2026-12-26 `find /` 挂死事故）**：递归扫描以文件系统根 / 盘符根（`/`、`/e`、`/cygdrive/e`、`C:\`）/ 家目录根（`~`）/ 伪文件系统根（`/proc`、`/sys`、`/dev`、`/cygdrive`）为起点时不再判只读，回落审批路径（不是硬 Deny）：`find /`、`grep -r ... /`、`ls -R /e`、`du /`、`rg /`、`tree /`，以及 `cd / && find .` 这类经 `cd` 到根后的无参/相对路径递归（含 `cd` 无参进家目录）。具名子目录（`find /e/apps ...`、`grep -rn foo /outside`）与非递归的根目录列表（`ls /`）照常免审。动机：本机 MSYS 的 `find /` 会钻进 `/proc/registry` 句柄泄漏点单核空转数小时。
+
+> **工具与 terminal 超时兜底（2026-12-26）**：三层补洞。① `terminal`：`[tools.terminal].timeout_secs`（默认 300，<10 回默认）到点查杀整棵进程树（`src/proc_tree.rs`：Windows Job Object `TerminateJobObject` / Unix 独立进程组 `kill(-pgid)`；`taskkill /T` 罩不住父进程先退成孤儿的 MSYS `find`），已产生的部分输出 + `[timeout after Ns: ...]` 提示作为工具结果回给模型继续决策；正常结束 `disarm` 保留 `nohup ... &` 后台进程，超时/取消（future 被 drop）自动查杀。② runner：`[runtime].tool_timeout_secs`（默认 900，<30 回默认）是通用工具兜底，`tokio::time::timeout` 包住 `execute_with_events`，到点取消并回 `[error: tool '...' timed out ...]`；上限取 `max(通用值, Tool::timeout_secs())`，terminal/delegate 自报超时 +30s 宽限以免被抢跑取消。③ `sink::run_turn`：`rx` 关闭后 `join.await` 只等 5 秒宽限，超时 `abort()`，`/stop` 与 `max_turn_duration` 自动停止不再被不响应取消的工具拖死。
+
 终端命令安全：由 `[tools.terminal]` 控制——（顶层安全模型——资产分级、防线分层与闸门准入判据——见 [ADR-0033](docs/adr/0033-security-model.md)；下述字符串层机制定位为 L5 审计线索与提示信号，非安全边界）
 
 - `confirm`（`none` / `whitelist` 默认 / `always`）：是否需要交互式确认

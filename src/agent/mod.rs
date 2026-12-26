@@ -1524,6 +1524,13 @@ impl Agent {
                     .await;
             }
 
+            let (tool_timeout_secs, timezone) = {
+                let live = self.live_config.read().await;
+                (
+                    live.runtime.tool_timeout_secs,
+                    live.runtime.timezone.clone(),
+                )
+            };
             let ctx = crate::agent::approval::ApprovalContext {
                 policy: crate::security::PolicyContext {
                     mode: *self.permission_profile.read().await,
@@ -1542,12 +1549,13 @@ impl Agent {
                 agent_alias: self.alias.clone(),
                 audit: self.audit.clone(),
                 ask_user_timeout_secs: self.config.runtime.ask_user_timeout_secs as u64,
+                tool_timeout_secs,
                 // ADR-0032 T5：实例路由字段——仅任务实例 Some
                 instance_memory_path: self
                     .instance_name
                     .as_ref()
                     .map(|n| self.workspace.join("instances").join(n).join("MEMORY.md")),
-                timezone: self.live_config.read().await.runtime.timezone.clone(),
+                timezone,
             };
             let (tool_msgs, deferred) =
                 execute_tool_calls(&self.tools, &calls, channel, &ctx, Some(&event_tx)).await?;

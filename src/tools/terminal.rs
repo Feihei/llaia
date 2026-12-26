@@ -1,3 +1,4 @@
+use crate::config::DEFAULT_TERMINAL_TIMEOUT_SECS;
 use crate::path_guard;
 use crate::security::GuardCtx;
 use crate::tools::{Tool, ToolKind};
@@ -5,9 +6,8 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-#[cfg(windows)]
-use tokio::io::AsyncWriteExt;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command as TokioCommand;
 use tokio::sync::RwLock;
 
@@ -31,6 +31,9 @@ pub struct Terminal {
     /// （`[snapshot-guard]`）或基础设施文件（`[infra-guard]`）即拒——
     /// execute 与 execute_approved 同拒。
     guard: Option<Arc<GuardCtx>>,
+    /// 单条命令超时秒数（`[tools.terminal].timeout_secs`）：到点查杀整棵进程树，
+    /// 超时提示作为工具结果回给模型继续决策，而不是让整轮 turn 永久挂住。
+    timeout_secs: u64,
     /// Windows 上探测到的 Git Bash 路径；None 表示未找到，执行回退到 `cmd /C`。
     #[cfg(windows)]
     bash_path: Option<PathBuf>,
@@ -54,6 +57,7 @@ impl Terminal {
             delete_guard,
             scrub_child_env: false,
             guard: None,
+            timeout_secs: DEFAULT_TERMINAL_TIMEOUT_SECS,
             #[cfg(windows)]
             bash_path: detect_bash(),
         }
@@ -63,6 +67,12 @@ impl Terminal {
     pub fn with_hardening(mut self, scrub_child_env: bool, guard: Option<Arc<GuardCtx>>) -> Self {
         self.scrub_child_env = scrub_child_env;
         self.guard = guard;
+        self
+    }
+
+    /// 设置单条命令超时（秒）。配置层保证 >=10，这里只兜底非零。
+    pub fn with_timeout_secs(mut self, timeout_secs: u64) -> Self {
+        self.timeout_secs = timeout_secs.max(1);
         self
     }
 
@@ -194,6 +204,110 @@ fn is_msys_bash(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// 单条命令执行结果：正常结束（含非零退出码）或超时（整树已查杀）。
+enum ExecOutcome {
+    Exited(std::process::Output),
+    TimedOut {
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        timeout_secs: u64,
+    },
+}
+
+/// 读管道直到 EOF，写入共享缓冲；被 abort 时已读到的部分输出仍保留在缓冲里。
+fn spawn_pipe_reader<R>(pipe: Option<R>, buf: Arc<Mutex<Vec<u8>>>) -> tokio::task::JoinHandle<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let Some(mut pipe) = pipe else {
+            return;
+        };
+        let mut chunk = [0u8; 4096];
+        loop {
+            match pipe.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut b) = buf.lock() {
+                        b.extend_from_slice(&chunk[..n]);
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// 等待读取任务收尾：整树查杀后管道本应立即 EOF，2 秒宽限兜底泄漏句柄。
+async fn finish_pipe_reader(mut task: tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+    }
+}
+
+/// spawn → 绑定进程树 → 限时等待。
+///
+/// 超时后整棵进程树查杀（Windows Job Object / Unix 进程组），并返回已读出的部分
+/// 输出；命令正常结束时 `disarm`，不干扰 `nohup ... &` 这类有意留下的后台进程。
+async fn spawn_with_timeout(
+    mut cmd: TokioCommand,
+    stdin_script: Option<&str>,
+    timeout_secs: u64,
+) -> std::io::Result<ExecOutcome> {
+    cmd.stdin(if stdin_script.is_some() {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::null()
+    })
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    crate::proc_tree::ProcessTree::configure(&mut cmd);
+    let mut child = cmd.spawn()?;
+    let mut tree = crate::proc_tree::ProcessTree::attach(&child);
+    if let Some(script) = stdin_script {
+        if let Some(mut stdin) = child.stdin.take() {
+            // 子进程提前退出时写入报 BrokenPipe，不影响后续 wait 取退出状态
+            let _ = stdin.write_all(script.as_bytes()).await;
+            drop(stdin);
+        }
+    }
+    let stdout_buf = Arc::new(Mutex::new(Vec::new()));
+    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+    let out_task = spawn_pipe_reader(child.stdout.take(), stdout_buf.clone());
+    let err_task = spawn_pipe_reader(child.stderr.take(), stderr_buf.clone());
+    match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), child.wait()).await {
+        Ok(status) => {
+            let status = status?;
+            tree.disarm();
+            finish_pipe_reader(out_task).await;
+            finish_pipe_reader(err_task).await;
+            let stdout = stdout_buf.lock().map(|b| b.clone()).unwrap_or_default();
+            let stderr = stderr_buf.lock().map(|b| b.clone()).unwrap_or_default();
+            Ok(ExecOutcome::Exited(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            }))
+        }
+        Err(_) => {
+            tree.terminate();
+            // 已查杀，回收子进程避免僵尸；Job Object 绑定失败时 taskkill 兜底也给它 5 秒
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+            finish_pipe_reader(out_task).await;
+            finish_pipe_reader(err_task).await;
+            let stdout = stdout_buf.lock().map(|b| b.clone()).unwrap_or_default();
+            let stderr = stderr_buf.lock().map(|b| b.clone()).unwrap_or_default();
+            Ok(ExecOutcome::TimedOut {
+                stdout,
+                stderr,
+                timeout_secs,
+            })
+        }
+    }
+}
+
 /// 执行 shell 命令（Windows 分支）。
 ///
 /// - Git Bash 可用：`bash -s` 经 stdin 喂命令，绕开 MSVCRT argv 转义层——
@@ -206,33 +320,39 @@ async fn run_command(
     bash: Option<&Path>,
     workspace: &Path,
     scrub_child_env: bool,
-) -> std::io::Result<std::process::Output> {
+    timeout_secs: u64,
+) -> std::io::Result<ExecOutcome> {
     if let Some(bash) = bash {
         let mut cmd = TokioCommand::new(bash);
-        cmd.args(["-s"])
-            .current_dir(workspace)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+        cmd.args(["-s"]).current_dir(workspace);
         if scrub_child_env {
             crate::child_env::scrub_command_env(&mut cmd, &[]);
         }
-        let mut child = cmd.spawn()?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| std::io::Error::other("no stdin"))?;
-        stdin.write_all(command.as_bytes()).await?;
-        drop(stdin); // EOF → bash 读完脚本后自行退出
-        child.wait_with_output().await
+        spawn_with_timeout(cmd, Some(command), timeout_secs).await
     } else {
         let mut cmd = TokioCommand::new("cmd");
         cmd.raw_arg("/C").raw_arg(command).current_dir(workspace);
         if scrub_child_env {
             crate::child_env::scrub_command_env(&mut cmd, &[]);
         }
-        cmd.output().await
+        spawn_with_timeout(cmd, None, timeout_secs).await
     }
+}
+
+/// 执行 shell 命令（Unix 分支）：`sh -c` + 独立进程组，超时杀整组。
+#[cfg(not(windows))]
+async fn run_command(
+    command: &str,
+    workspace: &Path,
+    scrub_child_env: bool,
+    timeout_secs: u64,
+) -> std::io::Result<ExecOutcome> {
+    let mut cmd = TokioCommand::new("sh");
+    cmd.args(["-c", command]).current_dir(workspace);
+    if scrub_child_env {
+        crate::child_env::scrub_command_env(&mut cmd, &[]);
+    }
+    spawn_with_timeout(cmd, None, timeout_secs).await
 }
 
 #[async_trait]
@@ -257,6 +377,10 @@ impl Tool for Terminal {
     }
     fn kind(&self) -> ToolKind {
         ToolKind::Shell
+    }
+    /// terminal 自带超时与进程树查杀；runner 通用兜底在其后留 30s 收尾宽限。
+    fn timeout_secs(&self) -> Option<u64> {
+        Some(self.timeout_secs.saturating_add(30))
     }
     async fn execute(&self, args: &Value, channel: &str) -> Result<String> {
         self.run(args, false, channel).await
@@ -328,36 +452,54 @@ impl Terminal {
         }
 
         #[cfg(windows)]
-        let output = run_command(
+        let outcome = run_command(
             command,
             self.bash_path.as_deref(),
             &workspace,
             self.scrub_child_env,
+            self.timeout_secs,
         )
         .await;
         #[cfg(not(windows))]
-        let output = {
-            let mut cmd = TokioCommand::new("sh");
-            cmd.args(["-c", command]).current_dir(&workspace);
-            if self.scrub_child_env {
-                crate::child_env::scrub_command_env(&mut cmd, &[]);
-            }
-            cmd.output().await
-        };
+        let outcome =
+            run_command(command, &workspace, self.scrub_child_env, self.timeout_secs).await;
 
-        let output = output.map_err(|e| anyhow!("spawn: {}", e))?;
+        let outcome = outcome.map_err(|e| anyhow!("spawn: {}", e))?;
         let mut combined = String::new();
-        if !output.stdout.is_empty() {
-            combined.push_str(&String::from_utf8_lossy(&output.stdout));
-        }
-        if !output.stderr.is_empty() {
-            combined.push_str(&String::from_utf8_lossy(&output.stderr));
-        }
-        if !output.status.success() {
-            combined.push_str(&format!(
-                "\n[exit code: {}]",
-                output.status.code().unwrap_or(-1)
-            ));
+        match outcome {
+            ExecOutcome::Exited(output) => {
+                if !output.stdout.is_empty() {
+                    combined.push_str(&String::from_utf8_lossy(&output.stdout));
+                }
+                if !output.stderr.is_empty() {
+                    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+                }
+                if !output.status.success() {
+                    combined.push_str(&format!(
+                        "\n[exit code: {}]",
+                        output.status.code().unwrap_or(-1)
+                    ));
+                }
+            }
+            ExecOutcome::TimedOut {
+                stdout,
+                stderr,
+                timeout_secs,
+            } => {
+                if !stdout.is_empty() {
+                    combined.push_str(&String::from_utf8_lossy(&stdout));
+                }
+                if !stderr.is_empty() {
+                    combined.push_str(&String::from_utf8_lossy(&stderr));
+                }
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&format!(
+                    "[timeout after {}s: command exceeded tools.terminal.timeout_secs; whole process tree killed]",
+                    timeout_secs
+                ));
+            }
         }
         if !guard_notice.is_empty() {
             combined = format!("{}\n{}", guard_notice, combined);
@@ -706,6 +848,37 @@ mod tests {
             .await
             .unwrap();
         assert!(result.contains("hello"));
+    }
+
+    /// 超时兜底：命令到点被查杀（含子孙进程 sleep），已产生的部分输出保留，
+    /// 结果文本带超时提示回给模型，而不是整轮 turn 永久挂住。
+    #[tokio::test]
+    async fn test_command_timeout_returns_notice_and_partial_output() {
+        let (_g, ws) = make_workspace();
+        let t = term("none", ws).with_timeout_secs(1);
+        #[cfg(windows)]
+        let has_bash = t.bash_path.is_some();
+        #[cfg(not(windows))]
+        let has_bash = true;
+        let command = if has_bash {
+            "echo before-timeout; sleep 20"
+        } else {
+            "ping -n 20 127.0.0.1"
+        };
+        let started = std::time::Instant::now();
+        let out = t
+            .execute(&serde_json::json!({ "command": command }), "cli")
+            .await
+            .unwrap();
+        assert!(out.contains("timeout after 1s"), "got: {out}");
+        if has_bash {
+            assert!(out.contains("before-timeout"), "partial output lost: {out}");
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(15),
+            "timeout did not return promptly: {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

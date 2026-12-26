@@ -42,6 +42,7 @@ max_iterations = 10
 # tool_result_cap = 32768           # optional: max chars per tool result text (truncated beyond; full result kept in sessions.db)
 # keepalive_interval_secs = 600     # optional: "still working" heartbeat interval for long tasks (seconds)
 # max_turn_duration_secs = 3600     # optional: hard stop for a single turn (seconds)
+# tool_timeout_secs = 900           # optional: per-tool execution backstop timeout (seconds); tools with their own timeout (terminal/delegate) get extra grace on top
 # cron_allow_inline_interpreter = false  # optional: let cron channels run inline interpreter commands (python -c etc.) without forced approval; out-of-scope ops stay denied. Default false
 #
 # Security hardening (ADR-0033)
@@ -199,6 +200,7 @@ confirm = "none"
 command_policy = "blacklist"
 command_whitelist = []
 interpret_inline = "approval"   # approval (default): force /ok approval for interpreter inline code like `python -c`, even inside workspace; off disables the gate
+timeout_secs = 300              # per-command timeout (seconds); on timeout the whole process tree is killed and the notice returned to the model
 
 [tools.search]
 provider = ""                  # provider id reference (service family, e.g. "tv" configured above); empty = no search tool

@@ -225,6 +225,9 @@ pub struct ApprovalContext {
     pub audit: Option<Arc<crate::audit::AuditLog>>,
     /// ask_user 超时秒数（ADR-0022），构造自 `[runtime].ask_user_timeout_secs`
     pub ask_user_timeout_secs: u64,
+    /// 单个工具执行兜底超时秒数，构造自 `[runtime].tool_timeout_secs`；
+    /// 与工具自报超时（`Tool::timeout_secs`）取较大值作为 runner 的等待上限。
+    pub tool_timeout_secs: u64,
     /// 实例私有 MEMORY 路径（ADR-0032 T5）：仅任务实例 Some——runner 据此把
     /// memory_write 路由到 `<home>/workspace/instances/<n>/MEMORY.md`；
     /// main 为 None（走共享 MemoryWrite 工具写主 MEMORY，现状不变）。

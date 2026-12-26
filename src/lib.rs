@@ -16,6 +16,7 @@ pub mod migrate;
 pub mod path_guard;
 pub mod pid;
 pub mod privilege;
+pub mod proc_tree;
 pub mod provider;
 pub mod security;
 pub mod skill;

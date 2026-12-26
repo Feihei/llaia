@@ -93,10 +93,21 @@ grep-regex = "0.1"
 # （本仓库自带 image 0.25，避免引入第二个 image 版本）
 qrcode = { version = "0.14", default-features = false }
 
+# 子进程树整树查杀（src/proc_tree.rs）：Windows 用 Job Object 绑定 bash + 子孙进程，
+# 超时/取消时 TerminateJobObject（MSYS 的 find 父进程先退成孤儿是 taskkill /T 罩不住的场景）。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+# Unix 侧用独立进程组 + kill(-pgid) 查杀整组。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 mockito = "1"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
+# sink 的 join 超时兜底测试用 start_paused 把 5 秒宽限瞬间走完
+tokio = { version = "1", features = ["test-util"] }
 
 # Strip release binaries at link time via the Rust toolchain's bundled
 # `llvm-strip` (multi-architecture aware). This replaces the per-platform

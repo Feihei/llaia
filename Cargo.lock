@@ -1703,6 +1703,7 @@ dependencies = [
  "html2text",
  "image",
  "lettre",
+ "libc",
  "mailparse",
  "md-5",
  "mime_guess",
@@ -1738,6 +1739,7 @@ dependencies = [
  "url",
  "uuid",
  "webpki-roots 0.26.11",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

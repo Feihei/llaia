@@ -57,6 +57,13 @@ pub trait Tool: Send + Sync {
         }
     }
 
+    /// 工具自身的执行上限（秒，含清理宽限）。runner 的通用兜底超时取
+    /// `max([runtime].tool_timeout_secs, 本值)`，避免把自带超时与清理逻辑的工具
+    /// 提前取消（terminal 超时需要自己杀进程树，delegate 自带子任务超时）。
+    fn timeout_secs(&self) -> Option<u64> {
+        None
+    }
+
     async fn execute(&self, args: &Value, channel: &str) -> Result<String>;
 
     /// 带事件转发的 execute：默认实现忽略 event_tx，直接调用 execute。

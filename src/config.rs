@@ -80,6 +80,12 @@ pub struct RuntimeConfig {
     /// 默认 3600（1 小时）；需大于心跳间隔才有意义。
     #[serde(default = "default_max_turn_duration")]
     pub max_turn_duration_secs: u64,
+    /// 通用工具执行兜底超时（秒）：runner 等待单个工具的上限，超时取消该工具并
+    /// 把 `[error: ... timed out ...]` 作为工具结果回给模型，避免任何工具挂死
+    /// 拖垮整轮。默认 900（15 分钟）；自带超时清理的工具（terminal / delegate）
+    /// 会在此基础上按自身超时 + 宽限期顺延，不会被提前取消。
+    #[serde(default = "default_tool_timeout")]
+    pub tool_timeout_secs: u64,
     /// cron 通道豁免 T3 内联解释器闸门（2026-10-01 dream 首跑被拦定案）。
     /// 开启后 `cron:<id>` 通道的 terminal 内联命令（`python -c` / `node -e` /
     /// `curl | bash` 等）不再强制人审——非交互频道本就无法审批（直接 Denied），
@@ -150,6 +156,7 @@ impl Default for RuntimeConfig {
             tool_result_cap: default_tool_result_cap(),
             keepalive_interval_secs: default_keepalive_interval(),
             max_turn_duration_secs: default_max_turn_duration(),
+            tool_timeout_secs: default_tool_timeout(),
             cron_allow_inline_interpreter: false,
             output_guard: default_output_guard(),
             guard_repeat_window: default_guard_repeat_window(),
@@ -189,6 +196,17 @@ fn default_keepalive_interval() -> u64 {
 
 fn default_max_turn_duration() -> u64 {
     3600
+}
+
+/// terminal 单条命令默认超时（秒）：超时后整棵进程树查杀，结果文本回给模型。
+/// 300 秒覆盖一般编译/测试；`find /` 这类无界扫描到点即停。
+pub const DEFAULT_TERMINAL_TIMEOUT_SECS: u64 = 300;
+
+/// 通用工具兜底默认超时（秒）。需大于 terminal 默认超时，自带超时的工具另行顺延。
+pub const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 900;
+
+fn default_tool_timeout() -> u64 {
+    DEFAULT_TOOL_TIMEOUT_SECS
 }
 
 fn default_output_guard() -> bool {
@@ -900,6 +918,10 @@ pub struct TerminalToolConfig {
     /// 静默真删——不建议）
     #[serde(default = "default_delete_guard")]
     pub delete_guard: String,
+    /// 单条命令超时秒数（2026-12-26）：超过即查杀整棵进程树（Windows Job Object /
+    /// Unix 进程组），把超时提示作为工具结果回给模型继续决策。默认 300；<10 回默认。
+    #[serde(default = "default_terminal_timeout")]
+    pub timeout_secs: u64,
 }
 
 impl Default for TerminalToolConfig {
@@ -911,6 +933,7 @@ impl Default for TerminalToolConfig {
             command_whitelist: default_command_whitelist(),
             interpret_inline: default_interpret_inline(),
             delete_guard: default_delete_guard(),
+            timeout_secs: default_terminal_timeout(),
         }
     }
 }
@@ -939,6 +962,10 @@ fn default_interpret_inline() -> String {
 
 fn default_delete_guard() -> String {
     "trash".into()
+}
+
+fn default_terminal_timeout() -> u64 {
+    DEFAULT_TERMINAL_TIMEOUT_SECS
 }
 
 fn default_command_whitelist() -> Vec<String> {
@@ -1577,6 +1604,21 @@ impl Config {
                 keep = config.runtime.keepalive_interval_secs,
                 "runtime.max_turn_duration_secs <= keepalive_interval_secs, no heartbeat will ever fire"
             );
+        }
+        // 超时兜底校验：过小会误杀正常构建/测试，兜底恢复默认
+        if config.runtime.tool_timeout_secs < 30 {
+            tracing::warn!(
+                secs = config.runtime.tool_timeout_secs,
+                "runtime.tool_timeout_secs too small (<30s), using default 900"
+            );
+            config.runtime.tool_timeout_secs = default_tool_timeout();
+        }
+        if config.tools.terminal.timeout_secs < 10 {
+            tracing::warn!(
+                secs = config.tools.terminal.timeout_secs,
+                "tools.terminal.timeout_secs too small (<10s), using default 300"
+            );
+            config.tools.terminal.timeout_secs = default_terminal_timeout();
         }
         // agent fallback 链引用校验：无效项移除（备用链是容错手段，不应阻塞启动）。
         // 先快照可用 chat model id 集合，避免 iter_mut 期间再借 config。
@@ -2294,6 +2336,9 @@ dir = "~/.llaia-test/logs"
         // runtime 默认值
         assert_eq!(config.runtime.context_threshold, 0.7);
         assert_eq!(config.runtime.max_iterations, 10);
+        // 工具/终端超时兜底默认值
+        assert_eq!(config.runtime.tool_timeout_secs, 900);
+        assert_eq!(config.tools.terminal.timeout_secs, 300);
     }
 
     #[test]

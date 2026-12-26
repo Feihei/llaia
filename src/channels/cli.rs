@@ -644,7 +644,8 @@ pub async fn build_single_agent(
                 Some(skills_dir.clone()),
                 config.tools.terminal.delete_guard != "off",
             )
-            .with_hardening(config.runtime.scrub_child_env, Some(guard_ctx.clone())),
+            .with_hardening(config.runtime.scrub_child_env, Some(guard_ctx.clone()))
+            .with_timeout_secs(config.tools.terminal.timeout_secs),
         ),
         Arc::new({
             // web_fetch 正文抽取：extract_provider 引用提供 extract 能力的
